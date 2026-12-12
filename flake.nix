@@ -80,7 +80,9 @@
           };
 
           nativeBuildInputs = nativeDeps ++ [ pkgs.makeWrapper ];
-          buildInputs = buildDeps;
+          # nixpkgs' cargo setup hook requires system AWS-LC and SQLite even
+          # when Cargo would build their bundled sources in a developer shell.
+          buildInputs = buildDeps ++ [ pkgs.aws-lc pkgs.sqlite ];
 
           RUSTFLAGS = "-C linker=clang -C link-arg=--ld-path=wild";
 
