@@ -10,10 +10,10 @@
 use crate::model::{AccountId, Message, MessageHeader};
 use crate::providers::html::extract_cids_from_html;
 use crate::providers::imap::{
-    collect_attachments, nested_rfc822_bytes, render_address, render_address_list, render_body,
+    collect_attachments, render_address, render_address_list, render_body,
 };
 use chrono::{DateTime, Utc};
-use mail_parser::{MessageParser, PartType};
+use mail_parser::MessageParser;
 
 /// Préfixe des identifiants de message synthétiques issus d'un `.eml` joint.
 /// Il ne correspond à aucun format d'identifiant provider (Graph, Gmail, ni
@@ -50,12 +50,7 @@ pub fn parse_attached_eml(
         let Some(part) = index.and_then(|index| parsed.attachments().nth(index)) else {
             continue;
         };
-        let bytes = match &part.body {
-            PartType::Binary(bytes) | PartType::InlineBinary(bytes) => bytes.to_vec(),
-            PartType::Text(text) | PartType::Html(text) => text.as_bytes().to_vec(),
-            PartType::Message(nested) => nested_rfc822_bytes(&parsed, part, nested).to_vec(),
-            _ => continue,
-        };
+        let bytes = part.decoded().into_owned();
         attachment.size = bytes.len() as u64;
         attachment.bytes = Some(bytes);
     }
@@ -130,6 +125,28 @@ Content-Type: text/plain\r\n\
 \r\n\
 Contenu du rapport.\r\n\
 --outer--\r\n";
+
+    #[test]
+    fn attachments_keep_original_bytes_and_nested_images_stay_in_their_message() {
+        let raw = concat!(
+            "MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n",
+            "--x\r\nContent-Type: text/plain\r\n\r\nBody\r\n",
+            "--x\r\nContent-Type: text/plain; charset=windows-1252\r\n",
+            "Content-Disposition: attachment; filename=sample.txt\r\n",
+            "Content-Transfer-Encoding: quoted-printable\r\n\r\n=C9\r\n",
+            "--x\r\nContent-Type: message/rfc822\r\n\r\n",
+            "Subject: Nested\r\nContent-Type: image/png\r\n",
+            "Content-ID: <image@example.test>\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\nAQID\r\n--x--\r\n"
+        );
+        let message = parse_attached_eml(raw.as_bytes(), AccountId::default(), "test".into())
+            .expect("multipart message");
+        assert!(message.inline_images.is_empty());
+        assert_eq!(message.attachments.len(), 2);
+        assert_eq!(message.attachments[0].bytes.as_deref(), Some(&[0xc9][..]));
+        assert_eq!(message.attachments[0].size, 1);
+        assert_eq!(message.attachments[1].mime, "message/rfc822");
+    }
 
     #[test]
     fn attached_eml_parses_into_a_standalone_message() {

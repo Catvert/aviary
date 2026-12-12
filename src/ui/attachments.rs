@@ -917,7 +917,10 @@ mod tests {
             zip::ZipArchive::new(Cursor::new(cursor.into_inner())).expect("zip should be readable");
 
         assert_eq!(archive.len(), 2);
-        assert_eq!(archive.by_index(0).unwrap().name(), "notes.txt");
-        assert_eq!(archive.by_index(1).unwrap().name(), "notes (2).txt");
+        assert_eq!(archive.by_index(0).unwrap().name().unwrap(), "notes.txt");
+        assert_eq!(
+            archive.by_index(1).unwrap().name().unwrap(),
+            "notes (2).txt"
+        );
     }
 }

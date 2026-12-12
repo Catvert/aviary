@@ -39,9 +39,9 @@ pub(super) fn push_pointer(
         };
         let ev = blitz_pointer(x, y, buttons, mods);
         DocOp::Ui(match phase {
-            PointerPhase::Down => UiEvent::PointerDown(ev),
-            PointerPhase::Move => UiEvent::PointerMove(ev),
-            PointerPhase::Up => UiEvent::PointerUp(ev),
+            PointerPhase::Down => UiEventData::PointerDown(ev),
+            PointerPhase::Move => UiEventData::PointerMove(ev),
+            PointerPhase::Up => UiEventData::PointerUp(ev),
         })
     };
     push_op(cx, key, op);
@@ -54,7 +54,7 @@ pub(super) fn blitz_pointer(
     mods: &gpui_kit::Modifiers,
 ) -> BlitzPointerEvent {
     BlitzPointerEvent {
-        id: BlitzPointerId::Mouse,
+        id: BlitzPointerId::mouse(),
         is_primary: true,
         coords: PointerCoords {
             page_x: x,
@@ -250,7 +250,9 @@ pub(super) fn process_batch(
         match op {
             DocOp::Ui(ev) => {
                 match &ev {
-                    UiEvent::PointerDown(e) if e.buttons.contains(MouseEventButtons::Primary) => {
+                    UiEventData::PointerDown(e)
+                        if e.buttons.contains(MouseEventButtons::Primary) =>
+                    {
                         let y = e.coords.page_y;
                         if let Some(ext) = st.sel_extent.take() {
                             st.mark_dirty(ext);
@@ -268,7 +270,9 @@ pub(super) fn process_batch(
                         st.rich_dragged = false;
                         interacted = true;
                     }
-                    UiEvent::PointerMove(e) if e.buttons.contains(MouseEventButtons::Primary) => {
+                    UiEventData::PointerMove(e)
+                        if e.buttons.contains(MouseEventButtons::Primary) =>
+                    {
                         let y = e.coords.page_y;
                         let prev = st.focus_y.unwrap_or(y);
                         st.mark_dirty((prev.min(y), prev.max(y)));
@@ -292,7 +296,7 @@ pub(super) fn process_batch(
                         }
                         interacted = true;
                     }
-                    UiEvent::PointerUp(e) => {
+                    UiEventData::PointerUp(e) => {
                         let y = e.coords.page_y;
                         st.mark_dirty((y, y));
                         if st.rich_dragged {
@@ -314,7 +318,7 @@ pub(super) fn process_batch(
                     }
                     _ => {}
                 }
-                doc.handle_ui_event(ev);
+                doc.handle_ui_event(UiEvent::untimed(ev));
             }
             DocOp::ClearSelection => {
                 doc.as_mut().clear_text_selection();
@@ -330,7 +334,7 @@ pub(super) fn process_batch(
             }
         }
     }
-    doc.as_mut().resolve(0.0);
+    doc.as_mut().resolve_at_frame_time();
 
     let hovered = st
         .preview_images

@@ -2,16 +2,17 @@ use blitz_traits::node_id::NodeId;
 use cssparser::Parser;
 use kurbo::{Affine, Rect as KurboRect};
 use linebender_resource_handle::Blob;
-use markup5ever::{LocalName, QualName, local_name};
-use selectors::matching::{ElementSelectorFlags, QuirksMode};
-use std::cell::Cell;
+use markup5ever::{LocalName, QualName, local_name, ns};
+use selectors::matching::QuirksMode;
 use std::str::FromStr;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, OnceLock};
+
+use crate::stylo::PresentationalHints;
+use crate::stylo::author_parser_context;
 use style::Atom;
-use style::parser::ParserContext;
 use style::properties::{Importance, PropertyDeclaration, PropertyId, SourcePropertyDeclaration};
-use style::stylesheets::{DocumentStyleSheet, Origin, UrlExtraData};
+use style::stylesheets::{DocumentStyleSheet, UrlExtraData};
 use style::values::computed::Display as StyloDisplay;
 use style::{
     properties::{PropertyDeclarationBlock, parse_style_attribute},
@@ -20,11 +21,11 @@ use style::{
     stylesheets::CssRuleType,
 };
 use style_dom::ElementState;
-use style_traits::ParsingMode;
 use taffy::{Cache, prelude::Layout};
 use thin_vec::ThinVec;
 use url::Url;
 
+use super::AtomicSelectorFlags;
 use super::stylo_data::StyloData;
 #[cfg(feature = "svg")]
 use super::svg::SvgImageData;
@@ -42,12 +43,22 @@ macro_rules! local_names {
     };
 }
 
+pub(crate) fn parse_classes(value: &str) -> ThinVec<Atom> {
+    value.split_ascii_whitespace().map(Atom::from).collect()
+}
+
 pub struct ElementData {
     /// The elements tag name, namespace and prefix
     pub name: QualName,
 
     /// The elements id attribute parsed as an atom (if it has one)
     pub id: Option<Atom>,
+
+    /// The elements class attribute split into atoms (empty if it has none).
+    /// Kept in sync with `attrs` by `ElementData::new` and the mutator's
+    /// `set_attribute`/`remove_attribute`, so selector matching can compare
+    /// atoms instead of re-splitting and re-interning the attribute string.
+    pub classes: ThinVec<Atom>,
 
     /// The element's attributes
     pub attrs: Attributes,
@@ -57,6 +68,10 @@ pub struct ElementData {
 
     /// The element's parsed style attribute (used by stylo)
     pub style_attribute: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
+
+    /// The declaration blocks of the element's presentational hints, built from its
+    /// attributes when style matching first asks for them. Cleared when an attribute changes.
+    pub(crate) presentational_hints: OnceLock<PresentationalHints>,
 
     /// Heterogeneous data that depends on the element's type.
     /// For example:
@@ -87,7 +102,7 @@ pub struct ElementData {
     // ---------------------------------------------------------------------
     /// Style data from stylo, plus a lock guard that allows access to it.
     pub stylo_element_data: StyloData,
-    pub selector_flags: Cell<ElementSelectorFlags>,
+    pub selector_flags: AtomicSelectorFlags,
     /// A clone of the document's shared style lock. Set when the owning
     /// [`Node`](super::Node) is constructed.
     pub guard: Option<SharedRwLock>,
@@ -100,6 +115,10 @@ pub struct ElementData {
     /// Whether this node or any of its descendants may carry `RestyleDamage`.
     /// Used by the damage propagation pass to skip unchanged subtrees.
     pub damaged_descendants: AtomicBool,
+    /// Whether an animation or transition set has ever been stored for this
+    /// element (or its pseudo-elements). Lets Stylo skip the animation lookups
+    /// for elements that have never animated.
+    pub may_have_animations: AtomicBool,
 
     // Pseudo element nodes
     pub before: Option<NodeId>,
@@ -201,7 +220,7 @@ pub struct DocumentData {
     /// Selector flags deposited here by `apply_selector_flags` when a
     /// `for_parent()` flag is applied while matching the root `<html>` element,
     /// whose parent node is the document.
-    pub selector_flags: Cell<ElementSelectorFlags>,
+    pub selector_flags: AtomicSelectorFlags,
     /// A clone of the document's shared style lock. Set when the owning
     /// [`Node`](super::Node) is constructed.
     pub guard: Option<SharedRwLock>,
@@ -239,7 +258,7 @@ impl DocumentData {
     pub fn new() -> Self {
         Self {
             stylo_element_data: Default::default(),
-            selector_flags: Cell::new(ElementSelectorFlags::empty()),
+            selector_flags: AtomicSelectorFlags::default(),
             guard: None,
             dirty_descendants: AtomicBool::new(true),
             damaged_descendants: AtomicBool::new(true),
@@ -300,6 +319,7 @@ impl Clone for ElementData {
         Self {
             name: self.name.clone(),
             id: self.id.clone(),
+            classes: self.classes.clone(),
             attrs: self.attrs.clone(),
             is_focussable: self.is_focussable,
             style_attribute: self.style_attribute.clone(),
@@ -311,14 +331,16 @@ impl Clone for ElementData {
             template_contents: self.template_contents,
 
             // Runtime state: reset to defaults.
+            presentational_hints: OnceLock::new(),
             stylo_element_data: Default::default(),
-            selector_flags: Cell::new(ElementSelectorFlags::empty()),
+            selector_flags: AtomicSelectorFlags::default(),
             guard: self.guard.clone(),
             element_state: self.element_state,
             has_snapshot: false,
             snapshot_handled: AtomicBool::new(false),
             dirty_descendants: AtomicBool::new(true),
             damaged_descendants: AtomicBool::new(true),
+            may_have_animations: AtomicBool::new(false),
             before: None,
             after: None,
             detailed_layout_info: taffy::DetailedLayoutInfo::None,
@@ -401,16 +423,23 @@ impl ElementData {
     pub fn new(name: QualName, attrs: Vec<Attribute>) -> Self {
         let id_attr_atom = attrs
             .iter()
-            .find(|attr| &attr.name.local == "id")
+            .find(|attr| attr.name.ns == markup5ever::ns!() && &attr.name.local == "id")
             .map(|attr| attr.value.as_ref())
             .map(|value: &str| Atom::from(value));
+        let classes = attrs
+            .iter()
+            .find(|attr| attr.name.ns == markup5ever::ns!() && &attr.name.local == "class")
+            .map(|attr| parse_classes(&attr.value))
+            .unwrap_or_default();
 
         let mut data = ElementData {
             name,
             id: id_attr_atom,
+            classes,
             attrs: Attributes::new(attrs),
             is_focussable: false,
             style_attribute: Default::default(),
+            presentational_hints: OnceLock::new(),
             inline_layout_data: None,
             list_item_data: None,
             special_data: SpecialElementData::None,
@@ -419,13 +448,14 @@ impl ElementData {
             mask_images: ThinVec::new(),
 
             stylo_element_data: Default::default(),
-            selector_flags: Cell::new(ElementSelectorFlags::empty()),
+            selector_flags: AtomicSelectorFlags::default(),
             guard: None,
             element_state: ElementState::empty(),
             has_snapshot: false,
             snapshot_handled: AtomicBool::new(false),
             dirty_descendants: AtomicBool::new(true),
             damaged_descendants: AtomicBool::new(true),
+            may_have_animations: AtomicBool::new(false),
             before: None,
             after: None,
             detailed_layout_info: taffy::DetailedLayoutInfo::None,
@@ -457,6 +487,9 @@ impl ElementData {
                 });
         }
 
+        data.flush_required_state();
+        data.flush_open_state();
+
         data
     }
 
@@ -477,6 +510,44 @@ impl ElementData {
     /// Detects the presence of the attribute, treating *any* value as truthy.
     pub fn has_attr(&self, name: impl PartialEq<LocalName>) -> bool {
         self.attrs.iter().any(|attr| name == attr.name.local)
+    }
+
+    /// The `href` of an SVG element such as `<image>` or `<use>`. As in SVG 2,
+    /// an unprefixed `href` takes precedence over `xlink:href`.
+    pub fn svg_href(&self) -> Option<&str> {
+        let href = |namespace| {
+            self.attrs
+                .iter()
+                .find(|attr| attr.name.local == local_name!("href") && attr.name.ns == namespace)
+                .map(|attr| &*attr.value)
+        };
+        href(ns!()).or_else(|| href(ns!(xlink)))
+    }
+
+    pub(crate) fn flush_required_state(&mut self) {
+        if self.name.ns != ns!(html)
+            || !matches!(
+                self.name.local,
+                local_name!("input") | local_name!("select") | local_name!("textarea")
+            )
+        {
+            return;
+        }
+
+        let mut required = self.attrs.get(&crate::qual_name!("required")).is_some();
+        if required
+            && self.name.local == local_name!("input")
+            && let Some(ty) = self.attrs.get(&crate::qual_name!("type"))
+        {
+            required = ![
+                "hidden", "range", "color", "submit", "image", "reset", "button",
+            ]
+            .iter()
+            .any(|name| ty.value.eq_ignore_ascii_case(name));
+        }
+
+        self.element_state.set(ElementState::REQUIRED, required);
+        self.element_state.set(ElementState::OPTIONAL_, !required);
     }
 
     pub fn can_be_disabled(&self) -> bool {
@@ -502,6 +573,14 @@ impl ElementData {
         if self.is_link() {
             self.element_state.insert(ElementState::UNVISITED);
         }
+    }
+
+    pub fn flush_open_state(&mut self) {
+        let is_open = matches!(
+            self.name.local,
+            local_name!("details") | local_name!("dialog")
+        ) && self.has_attr(local_name!("open"));
+        self.element_state.set(ElementState::OPEN, is_open);
     }
 
     pub fn image_data(&self) -> Option<&ImageData> {
@@ -666,9 +745,12 @@ impl ElementData {
     }
 
     pub fn flush_style_attribute(&mut self, guard: &SharedRwLock, url_extra_data: &UrlExtraData) {
-        self.style_attribute = self.attr(local_name!("style")).map(|style_str| {
+        let style = self.attrs.iter().find(|attr| {
+            attr.name.ns == markup5ever::ns!() && attr.name.local == local_name!("style")
+        });
+        self.style_attribute = style.map(|attr| {
             ServoArc::new(guard.wrap(parse_style_attribute(
-                style_str,
+                &attr.value,
                 url_extra_data,
                 None,
                 QuirksMode::NoQuirks,
@@ -684,17 +766,8 @@ impl ElementData {
         guard: &SharedRwLock,
         url_extra_data: UrlExtraData,
     ) -> bool {
-        let context = ParserContext::new(
-            Origin::Author,
-            &url_extra_data,
-            Some(CssRuleType::Style),
-            ParsingMode::DEFAULT,
-            QuirksMode::NoQuirks,
-            /* namespaces = */ Default::default(),
-            None,
-            None,
-            /* attr_taint = */ Default::default(),
-        );
+        let mut context =
+            author_parser_context(&url_extra_data, CssRuleType::Style, QuirksMode::NoQuirks);
 
         let Ok(property_id) = PropertyId::parse(name, &context) else {
             #[cfg(feature = "tracing")]
@@ -706,7 +779,7 @@ impl ElementData {
         let Ok(_) = PropertyDeclaration::parse_into(
             &mut source_property_declaration,
             property_id,
-            &context,
+            &mut context,
             &mut parser,
         ) else {
             #[cfg(feature = "tracing")]
@@ -751,17 +824,8 @@ impl ElementData {
         guard: &SharedRwLock,
         url_extra_data: UrlExtraData,
     ) -> bool {
-        let context = ParserContext::new(
-            Origin::Author,
-            &url_extra_data,
-            Some(CssRuleType::Style),
-            ParsingMode::DEFAULT,
-            QuirksMode::NoQuirks,
-            /* namespaces = */ Default::default(),
-            None,
-            None,
-            /* attr_taint = */ Default::default(),
-        );
+        let context =
+            author_parser_context(&url_extra_data, CssRuleType::Style, QuirksMode::NoQuirks);
         let Ok(property_id) = PropertyId::parse(name, &context) else {
             #[cfg(feature = "tracing")]
             tracing::warn!(property = name, "Unsupported property");
@@ -791,8 +855,11 @@ impl ElementData {
     }
 
     #[cfg(feature = "custom-widget")]
-    pub fn set_custom_widget(&mut self, widget: Box<dyn crate::Widget>) {
+    pub fn set_custom_widget(&mut self, mut widget: Box<dyn crate::Widget>) {
         use crate::node::custom_widget::CustomWidgetData;
+        for attr in self.attrs.iter() {
+            widget.attribute_changed(&attr.name.local, None, Some(&attr.value));
+        }
         self.special_data = SpecialElementData::CustomWidget(CustomWidgetData::new(widget));
     }
 
@@ -808,6 +875,10 @@ impl ElementData {
 
     pub fn take_inline_layout(&mut self) -> Option<Box<TextLayout>> {
         std::mem::take(&mut self.inline_layout_data)
+    }
+
+    pub(crate) fn is_button(&self) -> bool {
+        self.name.local == local_name!("button") || self.is_button_input()
     }
 
     pub(crate) fn is_button_input(&self) -> bool {
@@ -918,6 +989,10 @@ impl std::fmt::Debug for SpecialElementData {
 pub struct ListItemLayout {
     pub marker: Marker,
     pub position: ListItemLayoutPosition,
+    /// Offset (in physical CSS px) of the unrounded content box origin from the rounded one in
+    /// `final_layout`. Paint draws text from the unrounded origin so that it keeps its sub-pixel
+    /// position while box edges stay snapped. Set by the `writing-mode` layout pass; zero otherwise.
+    pub content_box_subpixel_offset: taffy::Point<f32>,
 }
 
 //We seperate chars from strings in order to optimise rendering - ie not needing to

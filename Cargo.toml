@@ -8,10 +8,9 @@ license = "Apache-2.0"
 readme = "README.md"
 keywords = ["email", "imap", "gmail", "calendar", "gpui"]
 categories = ["email", "gui"]
-# The Blitz/Stylo graph and the `const` blocks in this crate need a recent
-# toolchain; CI and shell.nix both provide it.
-rust-version = "1.97"
-# Never published to crates.io: the `[patch.crates-io]` block below pins three
+# GPUI 0.3.16 uses str::trim_prefix on Linux and in its proc macros.
+rust-version = "1.100"
+# Never published to crates.io: the `[patch.crates-io]` block below pins two
 # vendored crates, and cargo refuses to publish a crate whose dependencies are
 # patched. Distribution is by source and by the binaries the release workflow
 # attaches to a tag.
@@ -19,20 +18,16 @@ publish = false
 
 [dependencies]
 # UI facade keeps GPUI and the styled component layer on matching versions.
-gpui-kit = "0.9"
+gpui-kit = "0.13"
 # Embedded assets (Lucide SVG icons and fonts) served to gpui via AssetSource.
 rust-embed = "8"
 # BoxFuture for implementing gpui's HttpClient trait (intercepts inline
 # aviary-cid/... images; see ui/inline_images.rs).
 futures = "0.3"
 # Share Blitz font discovery with the GPUI Kit linked fontconfig backend.
-fontique = { version = "0.12", default-features = false }
+fontique = { version = "0.14", default-features = false }
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
-# Held on the 3.19 series: 3.20 raised its MSRV to Rust 1.99, above this
-# crate's `rust-version`. Release the pin with the toolchain. (It used to be
-# held on 3.13 because 3.14 moved to html5ever 0.40 ahead of Blitz and scraper;
-# all three now agree on 0.40, so the stack is compiled once again.)
-html-to-markdown-rs = "~3.19"
+html-to-markdown-rs = "4"
 # Used by `app::html_render` for the rich HTML viewer (alternative to the
 # markdown converter). `scraper` is built on `html5ever`; we lean on its
 # `Html`/`ElementRef` walker rather than implementing a TreeSink ourselves.
@@ -51,25 +46,21 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 # offscreen rendering. Floats preserve email table grids, complex scripts add
 # dictionary line breaking, and incremental layout keeps pointer interaction
 # from relaying out a whole newsletter. Versions aligned with the Blitz
-# 0.3.0-beta.4 workspace; incremental layout is now on by default at runtime.
-blitz-dom = { version = "0.3.0-beta.4", default-features = false, features = [
+# 0.3.0-beta.7 workspace; incremental layout is now on by default at runtime.
+blitz-dom = { version = "0.3.0-beta.7", default-features = false, features = [
     "svg",
     "woff",
     "system-fonts",
     "floats",
     "complex-scripts",
 ] }
-blitz-html = "0.3.0-beta.4"
-blitz-paint = "0.3.0-beta.4"
-blitz-traits = "0.3.0-beta.4"
-anyrender = "0.14"
+blitz-html = "0.3.0-beta.7"
+blitz-paint = "0.3.0-beta.7"
+blitz-traits = "0.3.0-beta.7"
+anyrender = "0.16"
 # `multithreading`: parallel vello_cpu rasterization (rayon, already in the
 # dependency graph through Stylo), speeding up full renders of large emails.
-anyrender_vello_cpu = { version = "0.18", features = ["multithreading"] }
-# anyrender_vello_cpu disables vello_cpu's default features and does not expose
-# its `png` switch. Re-enable it in the unified feature graph so Glifo can decode
-# the PNG strikes stored in Noto Color Emoji's CBDT table.
-vello_cpu = { version = "0.3", default-features = false, features = ["png"] }
+anyrender_vello_cpu = { version = "0.20", features = ["multithreading"] }
 peniko = "0.6"
 smallvec = "1"
 # Constructs Blitz UiEvents for faithful-mode selection and link interaction.
@@ -83,12 +74,14 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
 directories = "6"
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 chrono = { version = "0.4", features = ["serde", "clock", "unstable-locales"] }
 # Pure-Rust RFC 5545 parser/expander. Unlike the lighter `icalendar` parser,
 # calcard expands recurring events and resolves IANA/common Outlook time zones;
 # `runtime::ical` complements it for arbitrary embedded VTIMEZONE transitions.
 calcard = { version = "0.3.6", default-features = false }
+# GPUI Kit date pickers use civil dates, while provider APIs use chrono.
+jiff = "1"
 chrono-tz = "0.10"
 iana-time-zone = "0.1"
 open = "5"
@@ -102,7 +95,7 @@ urlencoding = "2"
 # Builds the local "download all" archive in the message viewer. Only the
 # pure-Rust DEFLATE backend is enabled; the crate's other archive codecs and
 # encryption support are unnecessary here.
-zip = { version = "8.6", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zip = { version = "9.9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 # i18n shared by the gpui UI, runtime, and providers.
 rust-i18n = "4"
 sys-locale = "0.3"
@@ -115,8 +108,7 @@ sys-locale = "0.3"
 # keyring stores the IMAP/SMTP password in the OS credential store
 # (Keychain / Credential Manager / Secret Service).
 imap = { version = "3.0.0-alpha.15", default-features = false, features = ["rustls-tls"] }
-rustls-connector = { version = "0.23", default-features = false, features = ["webpki-root-certs"] }
-mail-parser = "0.11"
+mail-parser = "1"
 lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder", "hostname", "pool", "webpki-roots"] }
 # Keyring 4's `v1` compatibility layer selects Keychain on macOS, Credential
 # Manager on Windows and freedesktop Secret Service on Linux. Its Linux store
@@ -219,4 +211,3 @@ opt-level = 3
 [patch.crates-io]
 cosmic-text = { path = "patches/cosmic-text" }
 blitz-dom = { path = "patches/blitz-dom" }
-blitz-paint = { path = "patches/blitz-paint" }

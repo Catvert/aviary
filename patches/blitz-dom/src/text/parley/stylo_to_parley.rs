@@ -20,13 +20,15 @@ pub(crate) mod stylo {
     pub(crate) use style::values::computed::BaselineShift;
     pub(crate) use style::values::computed::LineBreak;
     pub(crate) use style::values::computed::OverflowWrap;
+    pub(crate) use style::values::computed::TextTransform;
     pub(crate) use style::values::computed::WordBreak;
+    pub(crate) use style::values::computed::font::FontFamilyList;
     pub(crate) use style::values::computed::font::FontFeatureSettings;
+    pub(crate) use style::values::computed::font::FontOpticalSizing;
     pub(crate) use style::values::computed::font::FontStyle;
     pub(crate) use style::values::computed::font::FontVariantEastAsian;
     pub(crate) use style::values::computed::font::FontVariantLigatures;
     pub(crate) use style::values::computed::font::FontVariantNumeric;
-    pub(crate) use style::values::computed::font::FontVariationSettings;
     pub(crate) use style::values::computed::font::FontWeight;
     pub(crate) use style::values::computed::font::FontWidth;
     pub(crate) use style::values::computed::font::GenericFontFamily;
@@ -35,6 +37,7 @@ pub(crate) mod stylo {
     pub(crate) use style::values::generics::box_::BaselineShiftKeyword;
     pub(crate) use style::values::specified::TextAlignKeyword;
     pub(crate) use style::values::specified::TextAlignLast;
+    pub(crate) use style::values::specified::text::TextTransformCase;
 }
 
 pub(crate) mod parley {
@@ -57,6 +60,20 @@ pub(crate) fn generic_font_family(input: stylo::GenericFontFamily) -> parley::Ge
         stylo::GenericFontFamily::Fantasy => parley::GenericFamily::Fantasy,
         stylo::GenericFontFamily::SystemUi => parley::GenericFamily::SystemUi,
     }
+}
+
+/// The family to end a `font-family` list with, if any. When none of the listed
+/// families is available, browsers use their default font rather than the
+/// system fallback for the script (CSS 2.1 § 15.5, step 4). Blitz's default font
+/// is the initial value, `serif`. A list that names a generic family always
+/// finds a font, so it needs none.
+pub(crate) fn fallback_font_family(
+    families: &stylo::FontFamilyList,
+) -> Option<parley::GenericFamily> {
+    let names_generic = families
+        .iter()
+        .any(|family| matches!(family, stylo::SingleFontFamily::Generic(_)));
+    (!names_generic).then_some(parley::GenericFamily::Serif)
 }
 
 pub(crate) fn query_font_family(input: &stylo::SingleFontFamily) -> parley::QueryFamily<'_> {
@@ -100,15 +117,28 @@ pub(crate) fn font_style(input: stylo::FontStyle) -> parley::FontStyle {
     }
 }
 
-pub(crate) fn font_variations(input: &stylo::FontVariationSettings) -> Vec<parley::FontVariation> {
-    input
-        .0
-        .iter()
-        .map(|v| parley::FontVariation {
-            tag: parley::Tag::from_bytes(v.tag.0.to_be_bytes()),
-            value: v.value,
-        })
-        .collect()
+/// Converts `font-variation-settings`, adding an `opsz` axis value equal to the font size in CSS
+/// pixels when `font-optical-sizing` is `auto` (as browsers do), unless `opsz` is set explicitly.
+pub(crate) fn font_variations(
+    font_styles: &stylo::Font,
+    font_size: f32,
+) -> Vec<parley::FontVariation> {
+    const OPSZ: parley::Tag = parley::Tag::new(b"opsz");
+    let settings = &font_styles.font_variation_settings.0;
+    let auto_opsz = font_styles.font_optical_sizing == stylo::FontOpticalSizing::Auto
+        && !settings.iter().any(|v| v.tag.0.to_be_bytes() == *b"opsz");
+    let mut variations = Vec::with_capacity(settings.len() + usize::from(auto_opsz));
+    if auto_opsz {
+        variations.push(parley::FontVariation {
+            tag: OPSZ,
+            value: font_size,
+        });
+    }
+    variations.extend(settings.iter().map(|v| parley::FontVariation {
+        tag: parley::Tag::from_bytes(v.tag.0.to_be_bytes()),
+        value: v.value,
+    }));
+    variations
 }
 
 #[inline]
@@ -177,6 +207,17 @@ pub(crate) fn font_variant_caps(input: stylo::FontVariantCaps, out: &mut Vec<par
     match input {
         stylo::FontVariantCaps::Normal => {}
         stylo::FontVariantCaps::SmallCaps => out.push(feature(b"smcp", 1)),
+        stylo::FontVariantCaps::AllSmallCaps => {
+            out.push(feature(b"smcp", 1));
+            out.push(feature(b"c2sc", 1));
+        }
+        stylo::FontVariantCaps::PetiteCaps => out.push(feature(b"pcap", 1)),
+        stylo::FontVariantCaps::AllPetiteCaps => {
+            out.push(feature(b"pcap", 1));
+            out.push(feature(b"c2pc", 1));
+        }
+        stylo::FontVariantCaps::Unicase => out.push(feature(b"unic", 1)),
+        stylo::FontVariantCaps::TitlingCaps => out.push(feature(b"titl", 1)),
     }
 }
 
@@ -342,6 +383,8 @@ pub(crate) fn white_space_collapse(input: stylo::WhiteSpaceCollapse) -> parley::
 
         stylo::WhiteSpaceCollapse::PreserveBreaks => parley::WhiteSpaceCollapse::PreserveBreaks,
         stylo::WhiteSpaceCollapse::BreakSpaces => parley::WhiteSpaceCollapse::BreakSpaces,
+        // Parley has no mode that preserves spaces but converts segment breaks to spaces
+        stylo::WhiteSpaceCollapse::PreserveSpaces => parley::WhiteSpaceCollapse::Preserve,
     }
 }
 
@@ -351,13 +394,21 @@ pub(crate) fn white_space_collapse(input: stylo::WhiteSpaceCollapse) -> parley::
 /// Percentages are resolved against the element's own `line-height`.
 pub(crate) fn vertical_align(style: &stylo::ComputedValues) -> parley::VerticalAlign {
     let box_styles = style.get_box();
-    let alignment = match box_styles.clone_alignment_baseline() {
+    let alignment = match box_styles.slow_clone_alignment_baseline() {
         stylo::AlignmentBaseline::Baseline => parley::AlignmentBaseline::Baseline,
         stylo::AlignmentBaseline::TextTop => parley::AlignmentBaseline::TextTop,
         stylo::AlignmentBaseline::TextBottom => parley::AlignmentBaseline::TextBottom,
         stylo::AlignmentBaseline::Middle => parley::AlignmentBaseline::Middle,
+        // TODO: Parley has no modern baseline metrics yet (these values are behind
+        // Stylo's `layout.css.baseline-metric.modern.enabled` pref). Approximate them.
+        stylo::AlignmentBaseline::Alphabetic | stylo::AlignmentBaseline::Mathematical => {
+            parley::AlignmentBaseline::Baseline
+        }
+        stylo::AlignmentBaseline::Ideographic => parley::AlignmentBaseline::TextBottom,
+        stylo::AlignmentBaseline::Central => parley::AlignmentBaseline::Middle,
+        stylo::AlignmentBaseline::Hanging => parley::AlignmentBaseline::TextTop,
     };
-    let shift = match box_styles.clone_baseline_shift() {
+    let shift = match box_styles.get_baseline_shift() {
         stylo::BaselineShift::Keyword(stylo::BaselineShiftKeyword::Sub) => {
             parley::BaselineShift::Sub
         }
@@ -427,11 +478,11 @@ pub(crate) fn style(
     let font_weight = self::font_weight(font_styles.font_weight);
     let font_style = self::font_style(font_styles.font_style);
     let font_width = self::font_width(font_styles.font_width);
-    let font_variations = self::font_variations(&font_styles.font_variation_settings);
+    let font_variations = self::font_variations(font_styles, font_size);
     let font_features = self::font_features(font_styles);
 
     // Convert font family
-    let families: Vec<_> = font_styles
+    let mut families: Vec<_> = font_styles
         .font_family
         .families
         .list
@@ -463,12 +514,17 @@ pub(crate) fn style(
             }
         })
         .collect();
+    families.extend(
+        self::fallback_font_family(&font_styles.font_family.families)
+            .map(parley::FontFamilyName::Generic),
+    );
 
     // Wrapping and breaking
     let word_break = match itext_styles.word_break {
         stylo::WordBreak::Normal => parley::WordBreak::Normal,
         stylo::WordBreak::BreakAll => parley::WordBreak::BreakAll,
         stylo::WordBreak::KeepAll => parley::WordBreak::KeepAll,
+        stylo::WordBreak::BreakWord => parley::WordBreak::Normal,
     };
     let line_break = match itext_styles.line_break {
         stylo::LineBreak::Loose => parley::LineBreak::Loose,
@@ -476,7 +532,11 @@ pub(crate) fn style(
         stylo::LineBreak::Auto | stylo::LineBreak::Strict => parley::LineBreak::Strict,
         stylo::LineBreak::Anywhere => parley::LineBreak::Anywhere,
     };
+    // `word-break: break-word` implies `overflow-wrap: anywhere`
     let overflow_wrap = match itext_styles.overflow_wrap {
+        _ if itext_styles.word_break == stylo::WordBreak::BreakWord => {
+            parley::OverflowWrap::Anywhere
+        }
         stylo::OverflowWrap::Normal => parley::OverflowWrap::Normal,
         stylo::OverflowWrap::BreakWord => parley::OverflowWrap::BreakWord,
         stylo::OverflowWrap::Anywhere => parley::OverflowWrap::Anywhere,
@@ -499,6 +559,7 @@ pub(crate) fn style(
         letter_spacing,
         text_wrap_mode,
         white_space_collapse: white_space_collapse(itext_styles.white_space_collapse),
+        collapsed_space: collapsed_space(itext_styles.text_transform),
         overflow_wrap,
         word_break,
         line_break,
@@ -522,6 +583,40 @@ pub(crate) fn style(
     }
 }
 
+/// The `text-transform`, `white-space-collapse` and language of `style`'s text.
+pub(crate) fn case_transform(style: &stylo::ComputedValues) -> parley_web::CaseTransform {
+    use stylo_taffy::CopyStyleGetters;
+    let input = style.clone_text_transform();
+    if input.is_empty() {
+        return parley_web::CaseTransform::NONE;
+    }
+    let text_transform = parley_web::TextTransform {
+        case: match input.case() {
+            stylo::TextTransformCase::None => parley_web::TextCase::None,
+            stylo::TextTransformCase::Uppercase => parley_web::TextCase::Uppercase,
+            stylo::TextTransformCase::Lowercase => parley_web::TextCase::Lowercase,
+            stylo::TextTransformCase::Capitalize => parley_web::TextCase::Capitalize,
+            stylo::TextTransformCase::MathAuto => parley_web::TextCase::MathAuto,
+        },
+        full_width: input.contains(stylo::TextTransform::FULL_WIDTH),
+        full_size_kana: input.contains(stylo::TextTransform::FULL_SIZE_KANA),
+    };
+    parley_web::CaseTransform::new(
+        text_transform,
+        white_space_collapse(style.clone_white_space_collapse()),
+        &style.get_font()._x_lang.0,
+    )
+}
+
+/// The space a collapsible white space run collapses to.
+pub(crate) fn collapsed_space(text_transform: stylo::TextTransform) -> parley::CollapsedSpace {
+    if text_transform.contains(stylo::TextTransform::FULL_WIDTH) {
+        parley::CollapsedSpace::IdeographicSpace
+    } else {
+        parley::CollapsedSpace::Space
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -542,8 +637,7 @@ mod tests {
                     tag: FontTag(u32::from_be_bytes(**tag)),
                     value: *value,
                 })
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
+                .collect(),
         )
     }
 

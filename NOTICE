@@ -26,7 +26,7 @@ Vendored crates (patches/)
   [patch.crates-io] with small local modifications documented in
   patches/README.md. They keep their upstream licenses:
 
-  blitz-dom, blitz-paint  — Apache-2.0 OR MIT
+  blitz-dom               — Apache-2.0 OR MIT
   cosmic-text             — Apache-2.0 OR MIT (LICENSE-APACHE, LICENSE-MIT)
 
 Aviary links against gpui (Apache-2.0), gpui-component (Apache-2.0) and the

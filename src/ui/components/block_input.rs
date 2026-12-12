@@ -1198,14 +1198,6 @@ struct BlockTextPrepaint {
     caret: Option<PaintQuad>,
 }
 
-impl IntoElement for BlockTextElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Element for BlockTextElement {
     type RequestLayoutState = ();
     type PrepaintState = BlockTextPrepaint;

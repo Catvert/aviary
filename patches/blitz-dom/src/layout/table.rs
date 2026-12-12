@@ -2,6 +2,7 @@ use blitz_traits::node_id::NodeId;
 use std::{ops::Range, sync::Arc};
 use style::logical_geometry::WritingMode;
 use style::properties::ComputedValues;
+use stylo_taffy::CopyStyleGetters;
 
 use atomic_refcell::AtomicRefCell;
 use markup5ever::local_name;
@@ -21,7 +22,8 @@ use style::{
 };
 use style_traits::values::specified::AllowedNumericType;
 use taffy::{
-    DetailedGridInfo, LayoutPartialTree as _, ResolveOrZero, TrackSizingFunction, style_helpers,
+    CalcHandle, DetailedGridInfo, LayoutPartialTree as _, ResolveOrZero, TrackSizingFunction,
+    style_helpers,
 };
 
 use crate::BaseDocument;
@@ -198,7 +200,9 @@ fn percent_plus_length(
             let ptr = calc as *const CalcLengthPercentage as *const ();
             // SAFETY: the pointer targets the heap allocation owned by `value`, which
             // is kept alive by `calc_values` for as long as the TableContext exists.
-            unsafe { taffy::Dimension::from_raw(taffy::CompactLength::calc(ptr)) }
+            unsafe {
+                taffy::Dimension::from_raw(taffy::CompactLength::calc(CalcHandle::from_ptr(ptr)))
+            }
         }
         UnpackedLengthPercentage::Length(len) => style_helpers::length(len.px()),
         UnpackedLengthPercentage::Percentage(p) => style_helpers::percent(p.0),
@@ -305,7 +309,7 @@ pub(crate) fn build_table_context(
     // table's full width. Modeling the redundant span as a second grid track
     // leaves a large empty strip and forces the preceding copy into the first
     // track. Tables declaring `<col>` elements are left alone.
-    if !cells.is_empty() && !cursor.has_real_columns && columns.is_empty() {
+    if cursor.num_columns > 1 && !cursor.has_real_columns && columns.is_empty() {
         for cell in &mut cells {
             cell.style.grid_column = taffy::Line {
                 start: style_helpers::auto(),
@@ -621,7 +625,7 @@ fn collect_table_cells(
             cursor.start_row();
 
             let height = node.primary_styles().and_then(|style| {
-                let height = stylo_taffy::convert::dimension(&style.clone_height());
+                let height = stylo_taffy::convert::dimension(style.get_height());
                 (height.tag() == taffy::CompactLength::LENGTH_TAG).then(|| height.value())
             });
             rows.push(TableRow {
@@ -769,7 +773,14 @@ fn collect_table_cells(
         DisplayInside::Flow
         | DisplayInside::FlowRoot
         | DisplayInside::Flex
-        | DisplayInside::Grid => {
+        | DisplayInside::Grid
+        | DisplayInside::GridLanes
+        | DisplayInside::Ruby
+        | DisplayInside::RubyBase
+        | DisplayInside::RubyBaseContainer
+        | DisplayInside::RubyText
+        | DisplayInside::RubyTextContainer
+        | DisplayInside::WebkitBox => {
             node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
             // Probably a table caption: ignore
             // println!(
@@ -833,8 +844,8 @@ impl taffy::LayoutPartialTree for TableTreeWrapper<'_, '_> {
         &self.ctx.style
     }
 
-    fn resolve_calc_value(&self, calc_ptr: *const (), parent_size: f32) -> f32 {
-        resolve_calc_value(calc_ptr, parent_size)
+    fn resolve_calc_value(&self, calc: CalcHandle, parent_size: f32) -> f32 {
+        resolve_calc_value(calc, parent_size)
     }
 
     fn set_unrounded_layout(&mut self, node_id: taffy::NodeId, layout: &taffy::Layout) {

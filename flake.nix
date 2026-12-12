@@ -27,6 +27,8 @@
       let
         pkgs = import nixpkgs { inherit system; };
 
+        rust = pkgs.rustPackages_1_100;
+
         # Libraries the binary dlopens at runtime: gpui renders through WGPU
         # (Vulkan), and the window/font/clipboard stack is resolved lazily. They
         # go on the RPATH of the built binary and into LD_LIBRARY_PATH for the
@@ -65,12 +67,12 @@
         testFontsConf = pkgs.makeFontsConf { fontDirectories = [ ./assets/fonts ]; };
       in
       {
-        packages.default = pkgs.rustPlatform.buildRustPackage {
+        packages.default = rust.rustPlatform.buildRustPackage {
           pname = "aviary";
           version = "0.3.1";
           src = self;
 
-          # `patches/` pins three crates through [patch.crates-io], so the lock
+          # `patches/` pins two crates through [patch.crates-io], so the lock
           # file references paths inside the tree rather than registry hashes.
           cargoLock = {
             lockFile = ./Cargo.lock;
@@ -143,7 +145,7 @@
         };
 
         devShells.default = pkgs.mkShell {
-          nativeBuildInputs = nativeDeps;
+          nativeBuildInputs = nativeDeps ++ (with rust; [ cargo rustc clippy rustfmt ]);
           buildInputs = buildDeps ++ [ pkgs.wl-clipboard ];
 
           LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath runtimeLibs;

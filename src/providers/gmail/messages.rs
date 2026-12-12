@@ -1795,7 +1795,7 @@ fn content_type_charset(content_type: &str) -> Option<String> {
 /// read as windows-1252 — by far the most common undeclared legacy charset,
 /// and a superset of Latin-1's printable range — rather than being dropped.
 fn decode_text_bytes(bytes: Vec<u8>, charset: Option<&str>) -> String {
-    use mail_parser::decoders::charsets::map::charset_decoder;
+    use mail_parser::decoders::charsets::charset_decoder;
     let declared_utf8 = charset.is_none_or(|charset| {
         let charset = charset.to_ascii_lowercase();
         matches!(charset.as_str(), "utf-8" | "utf8" | "us-ascii" | "ascii")

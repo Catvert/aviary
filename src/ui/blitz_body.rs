@@ -93,7 +93,7 @@ use blitz_html::HtmlDocument;
 use blitz_paint::paint_scene;
 use blitz_traits::events::{
     BlitzPointerEvent, BlitzPointerId, MouseEventButton, MouseEventButtons, Point as EventPoint,
-    PointerCoords, PointerDetails, UiEvent,
+    PointerCoords, PointerDetails, UiEvent, UiEventData,
 };
 use blitz_traits::navigation::NavigationProvider;
 use blitz_traits::shell::Viewport;
@@ -320,7 +320,7 @@ struct SelectedContent {
 
 /// Pending operation for the live document.
 enum DocOp {
-    Ui(UiEvent),
+    Ui(UiEventData),
     ClearSelection,
 }
 

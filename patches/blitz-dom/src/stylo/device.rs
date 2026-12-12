@@ -1,9 +1,10 @@
 //! Management of the Stylo [`Device`]: constructing it from shell state and
 //! coalescing changes to it (viewport resizes, zoom, color-scheme and media
-//! type changes) so that the stylist device is rebuilt at most once per
-//! [`resolve`](crate::BaseDocument::resolve), no matter how many changes
+//! type changes) so that the stylist device is updated at most once per
+//! [`resolve`](crate::BaseDocument::resolve_frame), no matter how many changes
 //! occurred since the last resolve.
 
+use std::hash::BuildHasher;
 use std::sync::{Arc, Mutex};
 
 use bitflags::bitflags;
@@ -11,13 +12,16 @@ use blitz_traits::shell::{ColorScheme, Viewport};
 use parley::FontContext;
 use selectors::matching::QuirksMode;
 use style::device::Device;
+use style::device::servo::MediaData;
 use style::media_queries::MediaType;
 use style::properties::ComputedValues;
 use style::properties::style_structs::Font;
-use style::queries::values::PrefersColorScheme;
+use style::queries::values::{
+    PrefersColorScheme, PrefersContrast, PrefersReducedMotion, PrefersReducedTransparency,
+};
 use style::servo::media_features::PointerCapabilities;
 
-use crate::font_metrics::BlitzFontMetricsProvider;
+use crate::text::parley::document::BlitzFontMetricsProvider;
 
 bitflags! {
     /// The set of changes to the [`Device`] that have accumulated since the
@@ -32,7 +36,8 @@ bitflags! {
         const VIEWPORT_SIZE = 0b0000_0001;
         /// The total scale factor (hidpi scale * zoom) changed. Requires
         /// invalidating cached inline layouts (text is shaped at a specific
-        /// scale) and a redraw.
+        /// scale), recomputing every node's transform and scrollable overflow
+        /// (kept in device pixels) and a redraw.
         const SCALE = 0b0000_0010;
         /// The preferred color scheme changed.
         const COLOR_SCHEME = 0b0000_0100;
@@ -64,24 +69,42 @@ pub(crate) fn make_device(
     media_type: MediaType,
     font_ctx: Arc<Mutex<FontContext>>,
 ) -> Device {
+    Device::new(
+        ComputedValues::initial_values_with_font_override(Font::initial_values()),
+        Box::new(BlitzFontMetricsProvider { font_ctx }),
+        "Submit Query".into(),
+        document_random_hasher_key(),
+        make_media_data(viewport, media_type),
+    )
+}
+
+/// A random per-document key for hashing the inputs of CSS `random()` functions, so that
+/// their values differ between documents.
+fn document_random_hasher_key() -> (u64, u64) {
+    let state = std::collections::hash_map::RandomState::new();
+    (state.hash_one(0u8), state.hash_one(1u8))
+}
+
+/// The [`MediaData`] (the media-query-visible state of the [`Device`]) for the given viewport
+/// and media type.
+pub(crate) fn make_media_data(viewport: &Viewport, media_type: MediaType) -> MediaData {
     let (width, height) = viewport.logical_size();
     let viewport_size = euclid::Size2D::new(width, height);
-    let device_size = euclid::Size2D::new(width, height) * viewport.scale();
     let device_pixel_ratio = euclid::Scale::new(viewport.scale());
-
-    Device::new(
+    MediaData {
         media_type,
-        QuirksMode::NoQuirks,
         viewport_size,
-        device_size,
+        device_size: viewport_size * device_pixel_ratio,
         device_pixel_ratio,
-        Box::new(BlitzFontMetricsProvider { font_ctx }),
-        ComputedValues::initial_values_with_font_override(Font::initial_values()),
-        match viewport.color_scheme {
+        quirks_mode: QuirksMode::NoQuirks,
+        prefers_color_scheme: match viewport.color_scheme {
             ColorScheme::Light => PrefersColorScheme::Light,
             ColorScheme::Dark => PrefersColorScheme::Dark,
         },
-        PointerCapabilities::default(),
-        PointerCapabilities::default(),
-    )
+        prefers_contrast: PrefersContrast::NoPreference,
+        prefers_reduced_motion: PrefersReducedMotion::NoPreference,
+        prefers_reduced_transparency: PrefersReducedTransparency::NoPreference,
+        primary_pointer_capabilities: PointerCapabilities::default(),
+        all_pointer_capabilities: PointerCapabilities::default(),
+    }
 }

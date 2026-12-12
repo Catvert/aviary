@@ -20,7 +20,7 @@ use base64::engine::DecodePaddingMode;
 use base64::engine::{general_purpose::GeneralPurpose, GeneralPurposeConfig};
 use base64::{alphabet, Engine as _};
 use chrono::{DateTime, Utc};
-use mail_parser::{Address, MessageParser, MimeHeaders, PartType};
+use mail_parser::{AddressList, MessageParser, PartKind, TextList};
 use std::collections::{HashMap, HashSet};
 
 const MERGED_FOLDER_PREFIX: &str = "aviary:imap-merged:v1:";
@@ -1450,31 +1450,13 @@ fn content_type_suggests_attachments(
     }
 }
 
-/// First entry of a `Message-ID` list header, brackets already stripped by
-/// mail-parser. A single-id header parses as `Text`, several as `TextList`.
-fn first_message_id(value: &mail_parser::HeaderValue<'_>) -> Option<String> {
-    match value {
-        mail_parser::HeaderValue::Text(text) => Some(text.as_ref()),
-        mail_parser::HeaderValue::TextList(list) => list.first().map(|id| id.as_ref()),
-        _ => None,
-    }
-    .map(str::trim)
-    .filter(|id| !id.is_empty())
-    .map(str::to_string)
-}
-
-/// Every id of a `References`/`In-Reply-To` style header, in order.
-fn all_message_ids(value: &mail_parser::HeaderValue<'_>) -> Vec<String> {
-    let ids: Vec<&str> = match value {
-        mail_parser::HeaderValue::Text(text) => vec![text.as_ref()],
-        mail_parser::HeaderValue::TextList(list) => list.iter().map(|id| id.as_ref()).collect(),
-        _ => Vec::new(),
-    };
-    ids.into_iter()
+/// mail-parser exposes both single and multiple message IDs as a list.
+fn message_ids(value: Option<TextList<'_>>) -> impl Iterator<Item = &str> {
+    value
+        .into_iter()
+        .flat_map(|ids| ids.iter())
         .map(str::trim)
         .filter(|id| !id.is_empty())
-        .map(str::to_string)
-        .collect()
 }
 
 /// The `In-Reply-To` and `References` headers a reply to `original` must
@@ -1486,19 +1468,15 @@ fn reply_thread_headers(original: &mail_parser::Message<'_>) -> Vec<(&'static st
     let Some(id) = original.message_id().filter(|id| !id.is_empty()) else {
         return Vec::new();
     };
-    let mut chain = all_message_ids(original.references());
+    let mut chain: Vec<_> = message_ids(original.references()).collect();
     if chain.is_empty() {
-        chain = all_message_ids(original.in_reply_to());
+        chain.extend(message_ids(original.in_reply_to()));
     }
-    chain.retain(|known| known != id);
-    chain.push(id.to_string());
-    let bracketed = |id: &String| format!("<{id}>");
+    chain.retain(|known| *known != id);
+    chain.push(id);
     vec![
         ("In-Reply-To", format!("<{id}>")),
-        (
-            "References",
-            chain.iter().map(bracketed).collect::<Vec<_>>().join(" "),
-        ),
+        ("References", format!("<{}>", chain.join("> <"))),
     ]
 }
 
@@ -1610,10 +1588,12 @@ pub async fn find_sent_message(
 ///   unrelated exchanges that happen to share a subject ("Re: contrat"), and
 ///   silently merging conversations is worse than leaving them apart.
 fn derived_conversation_id(parsed: &mail_parser::Message<'_>) -> Option<String> {
-    first_message_id(parsed.references())
-        .or_else(|| first_message_id(parsed.in_reply_to()))
-        .or_else(|| parsed.message_id().map(str::to_string))
+    message_ids(parsed.references())
+        .next()
+        .or_else(|| message_ids(parsed.in_reply_to()).next())
+        .or_else(|| parsed.message_id())
         .filter(|id| !id.is_empty())
+        .map(str::to_string)
 }
 
 fn custom_flags(fetch: &imap::types::Fetch) -> Vec<String> {
@@ -1668,38 +1648,34 @@ pub async fn note_last_action(auth: &ImapAuth<'_>, id: &str, action: LastAction)
     .await
 }
 
-pub(crate) fn render_address(addr: Option<&Address<'_>>) -> String {
+pub(crate) fn render_address(addr: Option<AddressList<'_>>) -> String {
     let Some(addr) = addr else {
         return String::new();
     };
     let Some(first) = addr.first() else {
         return String::new();
     };
-    let email = first.address.as_deref().unwrap_or("");
-    let name = first.name.as_deref().unwrap_or("");
+    let email = first.address().unwrap_or("");
+    let name = first.name().unwrap_or("");
     crate::ui::util::format_mailbox(name, email)
 }
 
 /// Render every address in an RFC 5322 list header (To, Cc) as its own
 /// `"Name <addr>"` string. Drafts re-open with these in the compose so
 /// recipient lists round-trip cleanly.
-pub(crate) fn render_address_list(addr: Option<&Address<'_>>) -> Vec<String> {
+pub(crate) fn render_address_list(addr: Option<AddressList<'_>>) -> Vec<String> {
     let Some(addr) = addr else {
         return Vec::new();
     };
-    addr.iter()
+    addr.mailboxes()
         .filter_map(|a| {
-            let email = a.address.as_deref().unwrap_or("");
-            let name = a.name.as_deref().unwrap_or("");
+            let email = a.address().unwrap_or("");
+            let name = a.name().unwrap_or("");
             Some(crate::ui::util::format_mailbox(name, email)).filter(|s| !s.is_empty())
         })
         .collect()
 }
 
-/// Pick a "best" body part out of a multipart/parsed message and convert
-/// HTML → Markdown so the viewer renders consistently with Graph/Gmail.
-/// Inline images come back keyed by their `Content-ID`, with the `cid:`
-/// references rewritten to Aviary's in-memory image URI scheme.
 /// Walk the parsed message via mail-parser's own `attachments()` iterator so
 /// ids retain the library's stable ordering. The iterator deliberately
 /// includes binary `inline` parts; those referenced by the HTML body are
@@ -1721,21 +1697,11 @@ pub(crate) fn collect_attachments(
         }) {
             continue;
         }
-        let size = match &part.body {
-            mail_parser::PartType::Binary(bytes) | mail_parser::PartType::InlineBinary(bytes) => {
-                bytes.len() as u64
-            }
-            mail_parser::PartType::Text(text) | mail_parser::PartType::Html(text) => {
-                text.len() as u64
-            }
-            // Un courriel joint (`message/rfc822`) est une pièce jointe à part
-            // entière — Outlook et Thunderbird l'affichent, l'ignorer ferait
-            // mentir l'icône de la liste.
-            mail_parser::PartType::Message(nested) => {
-                nested_rfc822_bytes(msg, part, nested).len() as u64
-            }
-            _ => continue,
-        };
+        if matches!(part.kind(), PartKind::Multipart) {
+            continue;
+        }
+        // Keep the original charset and count the same bytes we download.
+        let size = part.decoded_len() as u64;
         let mime = part
             .content_type()
             .map(|c| {
@@ -1749,7 +1715,7 @@ pub(crate) fn collect_attachments(
             })
             .unwrap_or_else(|| "application/octet-stream".to_string());
         let filename = part.attachment_name().map(|s| s.to_string());
-        let (mime, filename) = if let mail_parser::PartType::Message(nested) = &part.body {
+        let (mime, filename) = if let Some(nested) = part.nested() {
             // Souvent sans `Content-Disposition; filename=`: l'objet du
             // message joint est alors le nom le plus parlant.
             let name = filename
@@ -1774,26 +1740,6 @@ pub(crate) fn collect_attachments(
         });
     }
     out
-}
-
-/// Octets RFC 822 d'un message joint. Pour une partie encodée (base64,
-/// quoted-printable) mail-parser isole la charge décodée dans le
-/// `raw_message` du message imbriqué ; pour un message imbriqué en clair il
-/// y range en revanche tout le message *parent*, et c'est alors la tranche
-/// `offset_body..offset_end` de la partie qui délimite le vrai `.eml`.
-pub(crate) fn nested_rfc822_bytes<'a>(
-    outer: &'a mail_parser::Message<'_>,
-    part: &'a mail_parser::MessagePart<'_>,
-    nested: &'a mail_parser::Message<'_>,
-) -> &'a [u8] {
-    let nested_raw = nested.raw_message.as_ref();
-    if nested_raw != outer.raw_message.as_ref() {
-        return nested_raw;
-    }
-    outer
-        .raw_message
-        .get(part.offset_body as usize..part.offset_end as usize)
-        .unwrap_or(nested_raw)
 }
 
 pub async fn fetch_attachment(
@@ -1832,18 +1778,7 @@ pub async fn fetch_attachment(
             .attachments()
             .nth(index)
             .ok_or_else(|| anyhow!(tr!("attachment-error-not-found")))?;
-        match &part.body {
-            mail_parser::PartType::Binary(bytes) | mail_parser::PartType::InlineBinary(bytes) => {
-                Ok(bytes.to_vec())
-            }
-            mail_parser::PartType::Text(text) | mail_parser::PartType::Html(text) => {
-                Ok(text.as_bytes().to_vec())
-            }
-            mail_parser::PartType::Message(nested) => {
-                Ok(nested_rfc822_bytes(&parsed, part, nested).to_vec())
-            }
-            _ => Err(anyhow!(tr!("attachment-error-not-found"))),
-        }
+        Ok(part.decoded().into_owned())
     })
     .await
 }
@@ -1853,8 +1788,8 @@ pub(crate) fn render_body(
 ) -> (String, BodyFormat, Vec<InlineImage>, Option<String>) {
     // Collect inline images first so we can rewrite cid: refs in the HTML body.
     let mut inline_images: Vec<InlineImage> = Vec::new();
-    for part in msg.parts.iter() {
-        if let PartType::Binary(bytes) | PartType::InlineBinary(bytes) = &part.body {
+    for part in msg.root().parts() {
+        if matches!(part.kind(), PartKind::Binary | PartKind::InlineBinary) {
             let cid = match part.content_id() {
                 Some(id) => id.trim_matches(|c| c == '<' || c == '>').to_string(),
                 None => continue,
@@ -1874,7 +1809,7 @@ pub(crate) fn render_body(
             inline_images.push(InlineImage {
                 cid,
                 mime,
-                bytes: bytes.to_vec(),
+                bytes: part.decoded().into_owned(),
             });
         }
     }
@@ -2201,16 +2136,12 @@ Contenu du rapport.\r\n\
         assert_eq!(attachments[0].filename, "Rapport interne.eml");
         assert!(attachments[0].size > 0);
 
-        // Les octets extraits sont bien le .eml imbriqué, pas le message
-        // porteur entier (mail-parser range parfois tout le parent dans le
-        // raw_message imbriqué).
+        // A decoded attachment must contain only the nested message.
         let part = parsed.attachments().next().expect("attached message part");
-        let mail_parser::PartType::Message(nested) = &part.body else {
-            panic!("expected a nested message part");
-        };
-        let bytes = super::nested_rfc822_bytes(&parsed, part, nested);
+        assert!(part.nested().is_some());
+        let bytes = part.decoded();
         let reparsed = MessageParser::default()
-            .parse(bytes)
+            .parse(&bytes)
             .expect("nested rfc822 bytes must parse on their own");
         assert_eq!(reparsed.subject(), Some("Rapport interne"));
     }

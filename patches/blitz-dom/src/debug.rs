@@ -22,7 +22,7 @@ impl BaseDocument {
         #[cfg(feature = "tracing")]
         {
             tracing::info!("Layout: {:?}", node.final_layout());
-            tracing::info!("Display: {:?}", node.taffy_display());
+            tracing::info!("Display: {:?}", node.display_style());
         }
 
         println!("\nNode {} {}", node.id, node.node_debug_str());
@@ -72,8 +72,7 @@ impl BaseDocument {
                             )
                         }
                         PositionedLayoutItem::InlineBox(ibox) => print!(
-                            "BOX {:?} (id: {} x: {} y: {} w: {}, h: {})",
-                            ibox.kind,
+                            "BOX (id: {} x: {} y: {} w: {}, h: {})",
                             ibox.id,
                             ibox.x.round(),
                             ibox.y.round(),
@@ -94,10 +93,10 @@ impl BaseDocument {
             y = layout.location.y,
             width = layout.size.width,
             height = layout.size.height,
-            ol = layout.scrollable_overflow_rect.left,
-            or = layout.scrollable_overflow_rect.right,
-            ot = layout.scrollable_overflow_rect.top,
-            ob = layout.scrollable_overflow_rect.bottom,
+            ol = layout.scrollable_overflow_rect.left(),
+            or = layout.scrollable_overflow_rect.right(),
+            ot = layout.scrollable_overflow_rect.top(),
+            ob = layout.scrollable_overflow_rect.bottom(),
         );
         println!(
             "  border: l:{l} r:{r} t:{t} b:{b}",
@@ -178,7 +177,7 @@ mod tests {
         mutator.append_children(html, &[body]);
         mutator.append_children(root, &[html]);
         drop(mutator);
-        doc.resolve(0.0);
+        doc.resolve_at_frame_time();
 
         let doc: &BaseDocument = &doc;
         doc.print_taffy_tree();

@@ -11,9 +11,9 @@
 
 [package]
 edition = "2024"
-rust-version = "1.91.0"
+rust-version = "1.96.0"
 name = "blitz-dom"
-version = "0.3.0-beta.4"
+version = "0.3.0-beta.7"
 build = false
 autolib = false
 autobins = false
@@ -21,7 +21,6 @@ autoexamples = false
 autotests = false
 autobenches = false
 description = "Blitz DOM implementation"
-homepage = "https://github.com/dioxuslabs/blitz"
 documentation = "https://docs.rs/blitz-dom"
 readme = false
 categories = ["gui"]
@@ -46,23 +45,23 @@ default = [
     "custom-widget",
     "text-transform-icu",
 ]
+devtools = []
 file-input = []
 floats = [
     "taffy/float_layout",
     "stylo_taffy/floats",
 ]
 log-phase-times = ["debug_timer/enable"]
-parallel-construct = []
+parallel-construct = ["dep:thread_local"]
 scrollbars = []
 svg = [
     "dep:usvg",
     "dep:svgtypes",
+    "dep:png",
+    "dep:icu_properties",
 ]
 system-fonts = ["parley/system"]
-text-transform-icu = [
-    "dep:icu_casemap",
-    "dep:writeable",
-]
+text-transform-icu = ["parley_web/text-transform-icu"]
 tracing = ["dep:tracing"]
 woff = ["dep:wuff"]
 writing-mode = ["stylo_taffy/writing-mode"]
@@ -76,7 +75,7 @@ version = "0.25"
 optional = true
 
 [dependencies.anyrender]
-version = "0.14.0"
+version = "0.16.0"
 optional = true
 
 [dependencies.app_units]
@@ -89,7 +88,7 @@ version = "0.1.13"
 version = "2.8.0"
 
 [dependencies.blitz-traits]
-version = "=0.3.0-beta.4"
+version = "=0.3.0-beta.7"
 default-features = false
 
 [dependencies.color]
@@ -110,24 +109,10 @@ version = "0.22"
 [dependencies.html-escape]
 version = "0.2.13"
 
-[dependencies.icu_casemap]
-version = "2.3"
-features = ["compiled_data"]
-optional = true
-default-features = false
-
-[dependencies.icu_locale_core]
-version = "2.3"
-default-features = false
-
 [dependencies.icu_properties]
 version = "2.3"
 features = ["compiled_data"]
-default-features = false
-
-[dependencies.icu_segmenter]
-version = "2.3"
-features = ["compiled_data"]
+optional = true
 default-features = false
 
 [dependencies.image]
@@ -146,23 +131,36 @@ version = "0.1"
 [dependencies.markup5ever]
 version = "0.40.0"
 
-[dependencies.parley]
-version = "0.12"
+[dependencies.parlance]
+version = "0.1.2"
 features = ["std"]
+default-features = false
+
+[dependencies.parley]
+version = "0.14"
+features = ["std"]
+default-features = false
+
+[dependencies.parley_web]
+version = "0.1.0"
 default-features = false
 
 [dependencies.percent-encoding]
 version = "2.3.1"
 
+[dependencies.png]
+version = "0.18"
+optional = true
+
 [dependencies.rayon]
 version = "1"
 
 [dependencies.selectors]
-version = "0.41.0"
+version = "0.43.0"
 package = "selectors"
 
 [dependencies.skrifa]
-version = "0.44"
+version = "0.50"
 features = ["std"]
 default-features = false
 
@@ -173,32 +171,32 @@ version = "1.0.7"
 version = "1"
 
 [dependencies.style]
-version = "0.22.0"
+version = "0.25.0"
 package = "stylo"
 
 [dependencies.style_config]
-version = "0.22.0"
+version = "0.25.0"
 package = "stylo_static_prefs"
 
 [dependencies.style_dom]
-version = "0.22.0"
+version = "0.25.0"
 package = "stylo_dom"
 
 [dependencies.style_traits]
-version = "0.22.0"
+version = "0.25.0"
 package = "stylo_traits"
 
 [dependencies.stylo_taffy]
-version = "=0.3.0-beta.4"
+version = "=0.3.0-beta.7"
 features = ["default"]
 default-features = false
 
 [dependencies.svgtypes]
-version = "0.16.1"
+version = "0.16.2"
 optional = true
 
 [dependencies.taffy]
-version = "0.15"
+version = "0.16.1"
 features = [
     "std",
     "flexbox",
@@ -216,6 +214,7 @@ version = "0.2"
 
 [dependencies.thread_local]
 version = "1"
+optional = true
 
 [dependencies.tracing]
 version = "0.1.40"
@@ -225,14 +224,11 @@ optional = true
 version = "2.5.0"
 
 [dependencies.usvg]
-version = "0.48.1"
-optional = true
-
-[dependencies.web-time]
-version = "1"
-
-[dependencies.writeable]
-version = "0.6"
+version = "0.51.0"
+features = [
+    "text",
+    "svgz",
+]
 optional = true
 default-features = false
 

@@ -7,6 +7,7 @@ use super::account_selector::{
 };
 use super::addresses::RecipientInput;
 use super::app::AviaryApp;
+use super::datefmt::{picker_date, selected_day};
 use super::settings::{EventComposeSession, EventComposeSessionMode};
 use super::util;
 use crate::model::{AccountId, CalendarEvent, Provider};
@@ -28,12 +29,12 @@ pub struct EventComposeHandle {
     pub id: u64,
     pub window: Option<AnyWindowHandle>,
     pub view: WeakEntity<EventComposeView>,
+    _subscription: gpui_kit::Subscription,
 }
 
 pub struct InlineEventCompose {
     pub id: u64,
     pub view: Entity<EventComposeView>,
-    _subscription: gpui_kit::Subscription,
 }
 
 pub enum EventComposeEvent {
@@ -310,12 +311,9 @@ impl AviaryApp {
             id,
             window: None,
             view: view.downgrade(),
-        });
-        self.calendar.inline_compose = Some(InlineEventCompose {
-            id,
-            view,
             _subscription: subscription,
         });
+        self.calendar.inline_compose = Some(InlineEventCompose { id, view });
         self.sync_calendar_inline_compose_selection(cx);
         cx.notify();
     }
@@ -356,7 +354,7 @@ impl AviaryApp {
             .inline_compose
             .take()
             .expect("inline event compose checked above");
-        let view = inline.view;
+        let view = inline.view.clone();
         self.calendar.clear_date_selection();
         let title = view.read(cx).mode.title();
         view.update(cx, |view, cx| {
@@ -374,22 +372,44 @@ impl AviaryApp {
                 ..Default::default()
             },
             cx,
-            |_, _| view,
+            move |_, _| view,
         );
-        if let Ok((window, _)) = window {
-            if let Some(handle) = self
-                .calendar
-                .composes
-                .iter_mut()
-                .find(|handle| handle.id == request_id)
-            {
-                handle.window = Some(window);
-            }
-        } else {
-            self.calendar
-                .composes
-                .retain(|handle| handle.id != request_id);
-        }
+        cx.spawn(async move |this, cx| {
+            let opened = window.await;
+            let _ = this.update(cx, |this, cx| {
+                match opened {
+                    Ok((window, _)) => {
+                        if let Some(handle) = this
+                            .calendar
+                            .composes
+                            .iter_mut()
+                            .find(|h| h.id == request_id)
+                        {
+                            handle.window = Some(window);
+                        } else {
+                            let _ = window.update(cx, |_, window, _| window.remove_window());
+                        }
+                    }
+                    Err(_)
+                        if this.calendar.inline_compose.is_none()
+                            && this.calendar.composes.iter().any(|h| h.id == request_id) =>
+                    {
+                        inline.view.update(cx, |view, cx| {
+                            view.inline = true;
+                            cx.notify();
+                        });
+                        this.calendar.inline_compose = Some(inline);
+                        this.sync_calendar_inline_compose_selection(cx);
+                    }
+                    Err(_) => this
+                        .calendar
+                        .composes
+                        .retain(|handle| handle.id != request_id),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -651,7 +671,7 @@ impl EventComposeView {
         let date_picker = |date: NaiveDate, window: &mut Window, cx: &mut Context<Self>| {
             cx.new(move |cx| {
                 let mut state = DatePickerState::new(window, cx).date_format("%d/%m/%Y");
-                state.set_date(date, window, cx);
+                state.set_date(picker_date(date), window, cx);
                 state
             })
         };
@@ -718,16 +738,17 @@ impl EventComposeView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.start_date
-            .update(cx, |state, cx| state.set_date(start, window, cx));
+        self.start_date.update(cx, |state, cx| {
+            state.set_date(picker_date(start), window, cx)
+        });
         self.end_date
-            .update(cx, |state, cx| state.set_date(end, window, cx));
+            .update(cx, |state, cx| state.set_date(picker_date(end), window, cx));
         cx.notify();
     }
 
     fn selected_date_range(&self, cx: &gpui_kit::App) -> Option<(NaiveDate, NaiveDate)> {
-        let start = self.start_date.read(cx).date().start()?;
-        let end = self.end_date.read(cx).date().start()?;
+        let start = selected_day(self.start_date.read(cx).date())?;
+        let end = selected_day(self.end_date.read(cx).date())?;
         Some(if start <= end {
             (start, end)
         } else {
@@ -746,9 +767,9 @@ impl EventComposeView {
             location: self.location.read(cx).value().to_string(),
             attendees: self.attendees.read(cx).serialized(cx),
             description: self.description.read(cx).value().to_string(),
-            start_date: self.start_date.read(cx).date().start()?,
+            start_date: selected_day(self.start_date.read(cx).date())?,
             start_time: self.start_time.read(cx).value().to_string(),
-            end_date: self.end_date.read(cx).date().start()?,
+            end_date: selected_day(self.end_date.read(cx).date())?,
             end_time: self.end_time.read(cx).value().to_string(),
             all_day: self.all_day,
             online_meeting: self.online_meeting,
@@ -786,8 +807,8 @@ impl EventComposeView {
             cx.notify();
             return;
         }
-        let start_day = self.start_date.read(cx).date().start();
-        let end_day = self.end_date.read(cx).date().start();
+        let start_day = selected_day(self.start_date.read(cx).date());
+        let end_day = selected_day(self.end_date.read(cx).date());
         let (Some(start_day), Some(end_day)) = (start_day, end_day) else {
             self.error = Some(tr!("calendar-invalid-dates").to_string());
             cx.notify();

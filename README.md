@@ -102,7 +102,8 @@ just logout     # wipe pending and per-account credentials, forcing re-auth
 
 Running `cargo` directly works only if the libraries from `shell.nix` are
 already in scope (`nix-shell` first, or an equivalent setup on another distro).
-Built with Rust 1.97.
+GPUI requires Rust 1.100 or newer. The Nix environments provide the compiler,
+Cargo, rustfmt and Clippy.
 
 On macOS and Windows there is nothing to provide: `cargo build` works with a
 stock toolchain, and the `just` recipes fall back to plain cargo when
@@ -114,8 +115,8 @@ for any change.
 
 ### Patched dependencies
 
-`patches/` holds three crates pinned through `[patch.crates-io]` — `blitz-dom`,
-`blitz-paint` and `cosmic-text`. They are minimal buildable copies of upstream,
+`patches/` holds two crates pinned through `[patch.crates-io]` — `blitz-dom`
+and `cosmic-text`. They are minimal buildable copies of upstream,
 not forks to develop in — see `patches/README.md` for the exact versions and
 the modified files. One related constraint lives in the root manifest:
 

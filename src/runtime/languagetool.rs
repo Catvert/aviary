@@ -529,7 +529,7 @@ fn extract_archive(archive_path: &Path, destination: &Path) -> Result<()> {
     let mut extracted_size = 0_u64;
     for index in 0..archive.len() {
         let entry = archive.by_index(index)?;
-        let raw = entry.name();
+        let raw = entry.name()?;
         if raw.contains('\\') || raw.as_bytes().contains(&0) {
             anyhow::bail!("unsafe path in LanguageTool ZIP: {raw:?}");
         }

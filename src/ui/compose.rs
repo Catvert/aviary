@@ -2635,7 +2635,6 @@ impl AviaryApp {
             }
             ComposeEvent::Detach => {
                 let init = view.read(cx).to_init(cx);
-                self.close_compose(id, cx);
                 self.open_compose_window(init, window, cx);
             }
             ComposeEvent::ScheduleSend => {
@@ -2678,6 +2677,13 @@ impl AviaryApp {
             init.is_forward,
         );
         let bounds = gpui_kit::Bounds::centered(None, gpui_kit::size(px(720.), px(640.)), cx);
+        // Keep the original draft visible if the platform fails to open a
+        // window. A second detach or a close can win the race with this task.
+        let source = self
+            .composes
+            .iter()
+            .find(|h| h.id == id)
+            .map(|h| h.view.clone());
         let opened = gpui_kit::open_window(
             gpui_kit::WindowOptions {
                 window_bounds: Some(gpui_kit::WindowBounds::Windowed(bounds)),
@@ -2688,7 +2694,7 @@ impl AviaryApp {
                 ..Default::default()
             },
             cx,
-            |window, cx| {
+            move |window, cx| {
                 let editor_width_hint = Some(f32::from(window.viewport_size().width) - 16.0)
                     .filter(|width| *width >= 40.0);
                 let view = cx.new(|cx| {
@@ -2719,21 +2725,36 @@ impl AviaryApp {
                 view
             },
         );
-        if let Ok((window, view)) = opened {
-            cx.observe(&view, |this, _, _| this.session_dirty = true)
-                .detach();
-            let event_subscription = cx.subscribe_in(&view, main_window, Self::on_compose_event);
-            let preference_subscription = cx.subscribe(&view, Self::on_compose_preference_event);
-            self.composes.push(ComposeHandle {
-                id,
-                window: Some(window),
-                view: view.downgrade(),
-                pending_view: None,
-                _event_subscription: Some(event_subscription),
-                _preference_subscription: preference_subscription,
-            });
-        }
-        cx.notify();
+        cx.spawn_in(main_window, async move |this, cx| {
+            if let Ok((window, view)) = opened.await {
+                let _ = this.update_in(cx, |this, main_window, cx| {
+                    if let Some(source) = source {
+                        if !this.composes.iter().any(|h| h.view == source) {
+                            let _ = window.update(cx, |_, window, _| window.remove_window());
+                            return;
+                        }
+                        this.close_compose(id, cx);
+                    }
+                    cx.observe(&view, |this, _, _| this.session_dirty = true)
+                        .detach();
+                    let event_subscription =
+                        cx.subscribe_in(&view, main_window, Self::on_compose_event);
+                    let preference_subscription =
+                        cx.subscribe(&view, Self::on_compose_preference_event);
+                    this.composes.push(ComposeHandle {
+                        id,
+                        window: Some(window),
+                        view: view.downgrade(),
+                        pending_view: None,
+                        _event_subscription: Some(event_subscription),
+                        _preference_subscription: preference_subscription,
+                    });
+                    this.session_dirty = true;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     /// Optimistically removes a detached composer window while retaining its
@@ -2795,12 +2816,28 @@ impl AviaryApp {
                 ..Default::default()
             },
             cx,
-            |_, _| view,
+            move |_, _| view,
         );
-        if let Ok((window, _)) = restored {
-            self.composes[index].window = Some(window);
-            self.composes[index].pending_view = None;
-        }
+        cx.spawn(async move |this, cx| {
+            if let Ok((window, _)) = restored.await {
+                let _ = this.update(cx, |this, cx| {
+                    // Another operation can close or restore the composer while
+                    // the platform is creating its window.
+                    if let Some(handle) = this
+                        .composes
+                        .iter_mut()
+                        .find(|h| h.id == compose_id && h.window.is_none())
+                    {
+                        handle.window = Some(window);
+                        handle.pending_view = None;
+                        cx.notify();
+                    } else {
+                        let _ = window.update(cx, |_, window, _| window.remove_window());
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn close_compose(&mut self, compose_id: u64, cx: &mut Context<Self>) {

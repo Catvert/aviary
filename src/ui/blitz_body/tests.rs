@@ -504,19 +504,19 @@ fn a_frozen_view_leaves_the_cache_alone() {
 fn drag_batch(y_from: f32, y_to: f32) -> Vec<DocOp> {
     let mods = gpui_kit::Modifiers::default();
     vec![
-        DocOp::Ui(UiEvent::PointerDown(blitz_pointer(
+        DocOp::Ui(UiEventData::PointerDown(blitz_pointer(
             10.0,
             y_from,
             MouseEventButtons::Primary,
             &mods,
         ))),
-        DocOp::Ui(UiEvent::PointerMove(blitz_pointer(
+        DocOp::Ui(UiEventData::PointerMove(blitz_pointer(
             140.0,
             y_to,
             MouseEventButtons::Primary,
             &mods,
         ))),
-        DocOp::Ui(UiEvent::PointerUp(blitz_pointer(
+        DocOp::Ui(UiEventData::PointerUp(blitz_pointer(
             140.0,
             y_to,
             MouseEventButtons::empty(),
@@ -1010,6 +1010,30 @@ fn blitz_context_loads_embedded_fonts() {
         ctx.collection.generic_families(GenericFamily::Emoji).next(),
         Some(emoji)
     );
+}
+
+#[test]
+fn synthetic_italic_leans_to_the_right() {
+    // Inter is bundled without an italic face. Compare the edges of a single
+    // vertical stroke after both Blitz and Glifo have applied their transforms.
+    let (rendered, _doc, _) = render_test_doc_at_width(
+        r#"<body style="margin:0;padding:16px;background:white;color:black;font:italic 80px/1.2 Inter">I</body>"#,
+        LIGHT_THEME,
+        240,
+    );
+    let mut left_edges = tile_bytes(&rendered, 0)
+        .as_chunks::<{ 240 * 4 }>()
+        .0
+        .iter()
+        .filter_map(|row| {
+            row.as_chunks::<4>()
+                .0
+                .iter()
+                .position(|p| p[3] > 128 && p[0] < 128)
+        });
+    let top = left_edges.next().expect("top of the stroke");
+    let bottom = left_edges.next_back().expect("bottom of the stroke");
+    assert!(top > bottom, "italic stroke at x={top} above x={bottom}");
 }
 
 #[test]
@@ -1621,13 +1645,13 @@ fn simple_click_does_not_repaint() {
     let (_r, mut doc, render_h) =
         render_test_doc("<html><body><p style=\"font-size:16px\">Hello world</p></body></html>");
     let mods = gpui_kit::Modifiers::default();
-    let down = DocOp::Ui(UiEvent::PointerDown(blitz_pointer(
+    let down = DocOp::Ui(UiEventData::PointerDown(blitz_pointer(
         10.0,
         18.0,
         MouseEventButtons::Primary,
         &mods,
     )));
-    let up = DocOp::Ui(UiEvent::PointerUp(blitz_pointer(
+    let up = DocOp::Ui(UiEventData::PointerUp(blitz_pointer(
         10.0,
         18.0,
         MouseEventButtons::empty(),
@@ -1686,13 +1710,13 @@ fn click_on_image_is_detected_for_navigation_suppression() {
     let x = position.x + node.final_layout().size.width / 2.0;
     let y = position.y + node.final_layout().size.height / 2.0;
     let modifiers = gpui_kit::Modifiers::default();
-    let down = DocOp::Ui(UiEvent::PointerDown(blitz_pointer(
+    let down = DocOp::Ui(UiEventData::PointerDown(blitz_pointer(
         x,
         y,
         MouseEventButtons::Primary,
         &modifiers,
     )));
-    let up = DocOp::Ui(UiEvent::PointerUp(blitz_pointer(
+    let up = DocOp::Ui(UiEventData::PointerUp(blitz_pointer(
         x,
         y,
         MouseEventButtons::empty(),
@@ -1753,13 +1777,13 @@ fn click_on_link_navigates() {
     .expect("Blitz render");
 
     let mods = gpui_kit::Modifiers::default();
-    let down = DocOp::Ui(UiEvent::PointerDown(blitz_pointer(
+    let down = DocOp::Ui(UiEventData::PointerDown(blitz_pointer(
         30.0,
         18.0,
         MouseEventButtons::Primary,
         &mods,
     )));
-    let up = DocOp::Ui(UiEvent::PointerUp(blitz_pointer(
+    let up = DocOp::Ui(UiEventData::PointerUp(blitz_pointer(
         30.0,
         18.0,
         MouseEventButtons::empty(),
@@ -2358,7 +2382,7 @@ fn incremental_hover_reflows_and_restores_layout() {
 
     process_batch(
         &mut doc,
-        vec![DocOp::Ui(UiEvent::PointerMove(blitz_pointer(
+        vec![DocOp::Ui(UiEventData::PointerMove(blitz_pointer(
             target.x + 1.0,
             target.y + 1.0,
             MouseEventButtons::empty(),
@@ -2376,7 +2400,7 @@ fn incremental_hover_reflows_and_restores_layout() {
 
     process_batch(
         &mut doc,
-        vec![DocOp::Ui(UiEvent::PointerMove(blitz_pointer(
+        vec![DocOp::Ui(UiEventData::PointerMove(blitz_pointer(
             299.0,
             100.0,
             MouseEventButtons::empty(),

@@ -187,7 +187,7 @@ pub fn run(
             WindowBounds::Windowed(bounds)
         };
         cx.activate(true);
-        gpui_kit::open_window(
+        let opened = gpui_kit::open_window(
             WindowOptions {
                 window_bounds: Some(window_bounds),
                 titlebar: Some(gpui_kit::component::TitleBar::title_bar_options()),
@@ -195,11 +195,14 @@ pub fn run(
                 ..Default::default()
             },
             cx,
-            |window, cx| {
-                cx.new(|cx| app::AviaryApp::new(settings.clone(), external_requests, window, cx))
+            move |window, cx| {
+                cx.new(|cx| app::AviaryApp::new(settings, external_requests, window, cx))
             },
-        )
-        .expect("failed to open the main window");
+        );
+        cx.spawn(async move |_| {
+            opened.await.expect("failed to open the main window");
+        })
+        .detach();
     });
 }
 

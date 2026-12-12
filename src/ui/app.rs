@@ -899,9 +899,26 @@ impl AviaryApp {
         Self::load_ai_keys(settings.global.ai.plaintext_api_keys.clone(), window, cx);
 
         #[cfg(target_os = "linux")]
-        let tray = if settings.global.tray_enabled {
-            let (handle, mut tray_rx) = crate::tray::spawn();
+        if settings.global.tray_enabled {
+            // Connecting to the desktop session bus can block or fail on
+            // desktops without a notification area. Keep the window usable.
+            let tray = cx
+                .background_executor()
+                .spawn(async { crate::tray::spawn() });
             cx.spawn_in(window, async move |this, cx| {
+                let Ok((handle, mut tray_rx)) = tray.await else {
+                    log::warn!("System tray unavailable, continuing without a tray icon");
+                    return;
+                };
+                if this
+                    .update(cx, |app, _| {
+                        app.tray = Some(handle);
+                        app.update_tray_unread();
+                    })
+                    .is_err()
+                {
+                    return;
+                }
                 while let Some(action) = tray_rx.recv().await {
                     if this
                         .update_in(cx, |app, window, cx| app.handle_tray(action, window, cx))
@@ -912,10 +929,7 @@ impl AviaryApp {
                 }
             })
             .detach();
-            Some(handle)
-        } else {
-            None
-        };
+        }
 
         // A search does not survive a restart, only its history does. What was
         // persisted used to be the *text of the field* — a draft never
@@ -1114,7 +1128,7 @@ impl AviaryApp {
             folder_dialog_input: None,
             snooze_dialog_picker: None,
             #[cfg(target_os = "linux")]
-            tray,
+            tray: None,
         };
         app.restore_session_editors(restored_session, window, cx);
         cx.observe_self(|app, _| app.session_dirty = true).detach();

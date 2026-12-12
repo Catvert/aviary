@@ -138,7 +138,7 @@ pub(super) fn apply_resources_doc(
     visible: (f32, f32),
     still_pending: bool,
 ) -> Result<(Rendered, u32), String> {
-    doc.as_mut().resolve(0.0);
+    doc.as_mut().resolve_at_frame_time();
     let (tiles, truncated, render_h) =
         paint_tiles(doc, width_phys, scale, background, &[], None, visible)?;
     Ok((
@@ -187,7 +187,7 @@ pub(super) fn rerender_doc(
         viewport.set_hidpi_scale(scale.display as f32);
         viewport.set_zoom((scale.render / scale.display) as f32);
     }
-    doc.as_mut().resolve(0.0);
+    doc.as_mut().resolve_at_frame_time();
 
     let (tiles, truncated, render_h) =
         paint_tiles(doc, width_phys, scale, background, &[], None, visible)?;
@@ -302,7 +302,7 @@ pub(super) fn render_doc(
         resource_callback_cpu += callbacks_started.elapsed();
         cancellation.check()?;
         let pass_started = Instant::now();
-        doc.as_mut().resolve(0.0);
+        doc.as_mut().resolve_at_frame_time();
         resolve_cpu += pass_started.elapsed();
         resolve_passes += 1;
         cancellation.check()?;
@@ -482,6 +482,7 @@ pub(super) fn paint_tile_band(
                 background,
                 Default::default(),
                 &Rect::new(0.0, 0.0, f64::from(width_phys), f64::from(rows)),
+                Default::default(),
             );
             paint_scene(scene, doc.as_mut(), scale.render, width_phys, rows, 0, 0);
             paint_image_selection(scene, doc, selected_images, scale.render, start_row);
@@ -528,6 +529,7 @@ pub(super) fn paint_image_selection(
             color,
             Default::default(),
             &Rect::new(x, y, x + width, y + height),
+            Default::default(),
         );
     }
 }

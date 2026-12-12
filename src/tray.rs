@@ -97,10 +97,10 @@ impl TrayHandle {
     }
 }
 
-pub fn spawn() -> (TrayHandle, mpsc::UnboundedReceiver<TrayAction>) {
+pub fn spawn() -> Result<(TrayHandle, mpsc::UnboundedReceiver<TrayAction>), ksni::Error> {
     use ksni::blocking::TrayMethods;
     let (tx, rx) = mpsc::unbounded_channel();
     let tray = AviaryTray { tx, unread: 0 };
-    let handle = tray.spawn().expect("ksni tray spawn");
-    (TrayHandle { handle }, rx)
+    let handle = tray.spawn()?;
+    Ok((TrayHandle { handle }, rx))
 }

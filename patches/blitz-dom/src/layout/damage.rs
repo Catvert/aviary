@@ -1,9 +1,11 @@
 use blitz_traits::node_id::NodeId;
 #[cfg(feature = "svg")]
 use markup5ever::local_name;
+use stylo_taffy::CopyStyleGetters;
 
 use crate::net::ResourceHandler;
-use crate::node::{Node, NodeFlags};
+use crate::node::NodeFlags;
+use crate::stylo::BlitzNode;
 use crate::tree::NodeTree;
 use crate::{
     BaseDocument, net::ImageHandler, node::ImageResourceData, node::Status, util::ImageLayerKind,
@@ -208,7 +210,7 @@ impl BaseDocument {
             };
             let read_guard = self.guard.read();
             let guards = StylesheetGuards::same(&read_guard);
-            self.stylist.style_for_anonymous::<&Node>(
+            self.stylist.style_for_anonymous::<BlitzNode>(
                 &guards,
                 &PseudoElement::ServoAnonymousBox,
                 &parent_style,
@@ -233,7 +235,7 @@ impl BaseDocument {
                 };
 
                 // Compute precise damage, retaining the old style allocation if unchanged.
-                let diff = RestyleDamage::compute_style_difference::<&Node>(old_style, &style);
+                let diff = RestyleDamage::compute_style_difference::<BlitzNode>(old_style, &style);
                 let changed = matches!(diff.change, StyleChange::Changed { .. });
                 if changed {
                     data.styles.primary = Some(style.clone());
@@ -407,11 +409,7 @@ pub(crate) fn compute_layout_damage(old: &ComputedValues, new: &ComputedValues) 
             }
         }
 
-        if new.is_pseudo_style() && old.get_counters().content != new.get_counters().content {
-            return true;
-        }
-
-        false
+        new.is_pseudo_style() && old.get_counters().content != new.get_counters().content
     };
 
     let text_shaping_needs_recollect = || {
@@ -423,7 +421,7 @@ pub(crate) fn compute_layout_damage(old: &ComputedValues, new: &ComputedValues) 
 
         let old_text = old.get_inherited_text();
         let new_text = new.get_inherited_text();
-        if !std::ptr::eq(old_text, new_text)
+        !std::ptr::eq(old_text, new_text)
             && (old_text.white_space_collapse != new_text.white_space_collapse
                 || old_text.text_transform != new_text.text_transform
                 || old_text.word_break != new_text.word_break
@@ -432,11 +430,24 @@ pub(crate) fn compute_layout_damage(old: &ComputedValues, new: &ComputedValues) 
                 || old_text.letter_spacing != new_text.letter_spacing
                 || old_text.word_spacing != new_text.word_spacing
                 || old_text.text_rendering != new_text.text_rendering)
-        {
-            return true;
-        }
+    };
 
-        false
+    // Table layout bakes the sizes of the table and its internal boxes into the table
+    // context when the table is constructed.
+    let table_needs_rebuild = || {
+        matches!(
+            new.get_box().display.inside(),
+            DisplayInside::Table
+                | DisplayInside::TableRowGroup
+                | DisplayInside::TableColumn
+                | DisplayInside::TableColumnGroup
+                | DisplayInside::TableHeaderGroup
+                | DisplayInside::TableFooterGroup
+                | DisplayInside::TableRow
+                | DisplayInside::TableCell
+        ) && (old.get_position() != new.get_position()
+            || old.get_padding() != new.get_padding()
+            || old.get_border() != new.get_border())
     };
 
     #[allow(
@@ -446,6 +457,8 @@ pub(crate) fn compute_layout_damage(old: &ComputedValues, new: &ComputedValues) 
     if box_tree_needs_rebuild() {
         ALL_DAMAGE
     } else if text_shaping_needs_recollect() {
+        ALL_DAMAGE
+    } else if table_needs_rebuild() {
         ALL_DAMAGE
     } else if old.get_position().order != new.get_position().order
         // `position` is unchanged here (else the box tree would be rebuilt), so
@@ -503,9 +516,12 @@ impl BaseDocument {
                     node.insert_damage(ALL_DAMAGE);
                 }
             } else if let Some(input) = element.text_input_data_mut() {
-                input.editor.set_scale(scale);
-                let mut font_ctx = font_ctx.lock().unwrap();
-                input.editor.refresh_layout(&mut font_ctx, layout_ctx);
+                input.set_scale(scale);
+                // A textarea's text is laid out again once layout knows its width.
+                if !input.is_multiline {
+                    let mut font_ctx = font_ctx.lock().unwrap();
+                    input.editor.refresh_layout(&mut font_ctx, layout_ctx);
+                }
                 node.insert_damage(ONLY_RELAYOUT);
             }
         }
@@ -611,7 +627,7 @@ impl BaseDocument {
                                 doc_id,
                                 None, // Don't pass node_id, we'll handle via pending_images
                                 self.shell_provider.clone(),
-                                ImageHandler::new(kind.image_type(idx)),
+                                ImageHandler::new(kind.image_type(idx), self.font_ctx.clone()),
                             ),
                         );
 

@@ -181,7 +181,7 @@ impl AviaryApp {
         let tomorrow = (Local::now() + Duration::days(1)).date_naive();
         let picker = cx.new(|cx| {
             let mut state = DatePickerState::new(window, cx).date_format("%d/%m/%Y");
-            state.set_date(tomorrow, window, cx);
+            state.set_date(super::datefmt::picker_date(tomorrow), window, cx);
             state
         });
         self.snooze_dialog_picker = Some(picker.clone());
@@ -195,7 +195,7 @@ impl AviaryApp {
                 .confirmation()
                 .child(DatePicker::new(&picker))
                 .on_ok(move |_, window, cx| {
-                    let Some(date) = picker.read(cx).date().start() else {
+                    let Some(date) = super::datefmt::selected_day(picker.read(cx).date()) else {
                         return false;
                     };
                     let Some(deadline) = morning_of(date) else {
