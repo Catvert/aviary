@@ -257,8 +257,14 @@ pub(super) fn maintain_bands(
     let desired = (band_ix(paint_range.0), band_ix(paint_range.1));
     entry.desired_bands = Some(desired);
     entry.last_paint_range = Some(paint_range);
-    for ix in desired.0..=desired.1 {
-        if rendered.tiles[ix].image.is_none() && !entry.pending_bands.contains(&ix) {
+    for (ix, tile) in rendered
+        .tiles
+        .iter()
+        .enumerate()
+        .take(desired.1 + 1)
+        .skip(desired.0)
+    {
+        if tile.image.is_none() && !entry.pending_bands.contains(&ix) {
             entry.pending_bands.push(ix);
         }
     }
