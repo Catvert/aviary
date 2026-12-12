@@ -69,7 +69,7 @@
       {
         packages.default = rust.rustPlatform.buildRustPackage {
           pname = "aviary";
-          version = "0.3.1";
+          version = "0.3.2";
           src = self;
 
           # `patches/` pins two crates through [patch.crates-io], so the lock
