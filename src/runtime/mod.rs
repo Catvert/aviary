@@ -156,6 +156,8 @@ pub(super) struct BgAccount {
     pub imap_password: RwLock<Option<String>>,
     pub seen_ids: Mutex<HashSet<String>>,
     pub auto_refresh: Mutex<Option<JoinHandle<()>>>,
+    /// Discard a pin snapshot if a write completed during the provider read.
+    pub pin_revision: AtomicU64,
     pub mail_sync: Mutex<()>,
     /// Serializes replay so a reconnect and a newly submitted command cannot
     /// execute the same durable operation concurrently.
@@ -231,6 +233,7 @@ impl BgAccount {
             imap_password: RwLock::new(spec.imap_password),
             seen_ids: Mutex::new(HashSet::new()),
             auto_refresh: Mutex::new(None),
+            pin_revision: AtomicU64::new(0),
             mail_sync: Mutex::new(()),
             operation_drain: Mutex::new(()),
             operation_retry: Mutex::new(None),
@@ -610,6 +613,17 @@ async fn run(
                         phase: SearchPhase::Unavailable,
                     });
                 }
+            }
+            Cmd::SetPin {
+                account_id,
+                id,
+                pinned,
+            } => {
+                tokio::spawn(operations::submit(
+                    global.clone(),
+                    account_id,
+                    operation_store::OperationKind::SetPin { id, pinned },
+                ));
             }
             Cmd::SetFlag {
                 account_id,

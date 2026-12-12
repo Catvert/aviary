@@ -1241,6 +1241,7 @@
   "undo-bulk-not-junk-completed": "%{count} message(s) revenu(s) à la boîte de réception",
   "runtime-error-cache": "Cache local : %{error}",
   "runtime-error-delete-message": "Suppression : %{error}",
+  "runtime-error-pin": "Épinglage impossible. %{error}",
   "runtime-error-flag": "Étoile : %{error}",
   "runtime-error-read-state": "Marquer (non) lu : %{error}",
   "runtime-error-folders-auth": "Dossiers (auth) : %{error}",

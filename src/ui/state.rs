@@ -74,9 +74,23 @@ pub struct MailPagination {
     /// Number of messages present during the latest automatic pagination.
     /// Prevents repeatedly loading a successful page that added no rows.
     pub last_request_len: Option<usize>,
+    /// Out-of-page pins do not count towards the provider offset.
+    pub extra_pins: HashSet<String>,
     /// Runtime paginator generation for the all-mailboxes view. Responses from
     /// an earlier generation are ignored after a scope change or refresh.
     pub unified_request_id: u64,
+}
+
+impl MailPagination {
+    pub fn provider_offset(&self, messages: &[MessageHeader]) -> usize {
+        if self.extra_pins.is_empty() {
+            return messages.len();
+        }
+        messages
+            .iter()
+            .filter(|message| !self.extra_pins.contains(&message.id))
+            .count()
+    }
 }
 
 /// What the mail search box holds.
@@ -597,6 +611,20 @@ mod tests {
             conversation_id: Some("conversation-1".into()),
             internet_message_id: None,
         }
+    }
+
+    #[test]
+    fn old_pins_do_not_skip_rows_or_block_the_next_page() {
+        let mut pagination = super::MailPagination::default();
+        let messages = [
+            thread_header("a", "recent", true),
+            thread_header("a", "old", true),
+        ];
+        pagination.extra_pins.insert("old".into());
+        assert_eq!(pagination.provider_offset(&messages), 1);
+        assert_eq!(pagination.provider_offset(&messages[..1]), 1);
+        pagination.extra_pins.remove("old");
+        assert_eq!(pagination.provider_offset(&messages), 2);
     }
 
     fn reference(account: &str, id: &str) -> MessageRef {

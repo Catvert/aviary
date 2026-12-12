@@ -86,6 +86,11 @@ fn durable_operation(command: Cmd) -> Option<(AccountId, OperationKind)> {
                 target_folder_id,
             },
         )),
+        Cmd::SetPin {
+            account_id,
+            id,
+            pinned,
+        } => Some((account_id, OperationKind::SetPin { id, pinned })),
         Cmd::SetFlag {
             account_id,
             id,
@@ -550,6 +555,9 @@ async fn execute(account: Arc<BgAccount>, operation: StoredOperation) {
             )
             .await
         }
+        OperationKind::SetPin { id, pinned } => {
+            mailbox::perform_set_pin(&account, &id, pinned).await
+        }
         OperationKind::SetFlag { id, flagged } => {
             mailbox::perform_set_flag(account.clone(), id, flagged).await
         }
@@ -995,6 +1003,7 @@ fn operation_error(kind: &OperationKind, error: &str) -> String {
         OperationKind::Move { .. } => {
             tr!("runtime-error-move-message", { error: error }).to_string()
         }
+        OperationKind::SetPin { .. } => tr!("runtime-error-pin", {error: error}).to_string(),
         OperationKind::SetFlag { .. } => tr!("runtime-error-flag", { error: error }).to_string(),
         OperationKind::MarkRead { .. } => {
             tr!("runtime-error-read-state", { error: error }).to_string()

@@ -537,12 +537,56 @@ async fn schedule_throttled_refresh(
     }));
 }
 
+async fn sync_pins(
+    account: &BgAccount,
+    auth: &super::AuthOwned,
+    folder_id: Option<String>,
+) -> Result<()> {
+    // Shared mailboxes are visible to other delegates. Their personal pins
+    // must not silently become common to everyone with mailbox access.
+    if account.provider == Provider::Imap || account.shared.is_some() {
+        return Ok(());
+    }
+    let revision = account.pin_revision.load(Ordering::Acquire);
+    let permit = account.mailbox_permit().await;
+    let mut pins = retry_read(|| async {
+        account
+            .session(auth)
+            .message_pins(folder_id.as_deref())
+            .await
+    })
+    .await?;
+    drop(permit);
+    let pending = account
+        .global
+        .operations
+        .pending_pins(account.id.clone())
+        .await?;
+    if revision != account.pin_revision.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    for header in &mut pins.folder_headers {
+        header.account_id = account.id.clone();
+    }
+    account.emit(Evt::MessagePins {
+        pending,
+        account_id: account.id.clone(),
+        folder_id,
+        pins,
+    });
+    Ok(())
+}
+
 async fn sync_cached_folder(
     account: Arc<BgAccount>,
     auth: &super::AuthOwned,
     folder_id: Option<String>,
 ) {
     let _sync = account.mail_sync.lock().await;
+    if let Err(error) = sync_pins(&account, auth, folder_id.clone()).await {
+        // A failed/partial snapshot must never clear the last known pins.
+        log::warn!("pin synchronization failed: {error:#}");
+    }
     let stored_cursor = account
         .global
         .cache
@@ -1102,10 +1146,19 @@ pub(super) async fn perform_delete(account: Arc<BgAccount>, id: String) -> Resul
         .global
         .cache
         .remove_message(account.id.clone(), id.clone());
+    account.pin_revision.fetch_add(1, Ordering::Release);
     account.emit(Evt::MessageDeleted {
         account_id: account.id.clone(),
         id,
     });
+    Ok(())
+}
+
+pub(super) async fn perform_set_pin(account: &BgAccount, id: &str, pinned: bool) -> Result<()> {
+    let auth = account.ensure_auth().await?;
+    let _permit = account.mailbox_permit().await;
+    account.session(&auth).set_pin(id, pinned).await?;
+    account.pin_revision.fetch_add(1, Ordering::Release);
     Ok(())
 }
 
@@ -1321,6 +1374,7 @@ pub(super) async fn perform_move(
             new_id.clone(),
         );
     }
+    account.pin_revision.fetch_add(1, Ordering::Release);
     account.emit(Evt::MessageMoved {
         account_id: account.id.clone(),
         message_id,

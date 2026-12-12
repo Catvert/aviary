@@ -32,6 +32,7 @@ pub use messages::{
     list_folder_messages_page, list_from_sender, list_thread, mark_read, move_message, search,
     set_flag, sync_folder_messages,
 };
+pub(crate) use messages::{message_pins, set_pin};
 pub use people::list_people;
 pub use send::{delete_draft, save_draft, send_mail, send_reply};
 pub use tags::{

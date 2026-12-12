@@ -25,6 +25,10 @@ pub(super) enum OperationKind {
         source_folder_id: Option<String>,
         target_folder_id: String,
     },
+    SetPin {
+        id: String,
+        pinned: bool,
+    },
     SetFlag {
         id: String,
         flagged: bool,
@@ -65,7 +69,10 @@ pub(super) enum OperationKind {
 impl OperationKind {
     pub(super) fn message_id(&self) -> Option<&str> {
         match self {
-            Self::Delete { id } | Self::SetFlag { id, .. } | Self::MarkRead { id, .. } => Some(id),
+            Self::Delete { id }
+            | Self::SetPin { id, .. }
+            | Self::SetFlag { id, .. }
+            | Self::MarkRead { id, .. } => Some(id),
             Self::Move { message_id, .. } | Self::SetTag { message_id, .. } => Some(message_id),
             Self::QuickAction { execution, .. } => Some(&execution.message_id),
             Self::Send { .. } => None,
@@ -93,6 +100,7 @@ impl OperationKind {
         match self {
             Self::Delete { .. } => Some(MessageMutationKind::Delete),
             Self::Move { .. } => Some(MessageMutationKind::Move),
+            Self::SetPin { pinned, .. } => Some(MessageMutationKind::SetPin(*pinned)),
             Self::SetFlag { flagged, .. } => Some(MessageMutationKind::SetFlag(*flagged)),
             Self::MarkRead { silent: true, .. } => None,
             Self::MarkRead { read, .. } => Some(MessageMutationKind::MarkRead(*read)),
@@ -175,6 +183,10 @@ enum Request {
         kind: Box<OperationKind>,
         execute_at: i64,
         reply: oneshot::Sender<Result<StoredOperation>>,
+    },
+    PendingPins {
+        account_id: AccountId,
+        reply: oneshot::Sender<Result<Vec<(String, bool)>>>,
     },
     LoadDue {
         account_id: AccountId,
@@ -262,6 +274,13 @@ impl OperationStore {
                         } => {
                             let result = match &mut db {
                                 Ok(db) => db.enqueue_at(account_id, *kind, execute_at),
+                                Err(error) => Err(anyhow::anyhow!(error.to_string())),
+                            };
+                            let _ = reply.send(result);
+                        }
+                        Request::PendingPins { account_id, reply } => {
+                            let result = match &mut db {
+                                Ok(db) => db.pending_pins(&account_id),
                                 Err(error) => Err(anyhow::anyhow!(error.to_string())),
                             };
                             let _ = reply.send(result);
@@ -429,6 +448,14 @@ impl OperationStore {
                 execute_at,
                 reply,
             })
+            .context("operation store stopped")?;
+        rx.await.context("operation store stopped")?
+    }
+
+    pub(super) async fn pending_pins(&self, account_id: AccountId) -> Result<Vec<(String, bool)>> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(Request::PendingPins { account_id, reply })
             .context("operation store stopped")?;
         rx.await.context("operation store stopped")?
     }
@@ -714,6 +741,23 @@ impl OperationDb {
             params![id],
         )?;
         Ok(Some(name))
+    }
+
+    // Include rows waiting out a backoff after restart. Read in submission
+    // order so the latest intent wins, even before the outbox can drain.
+    fn pending_pins(&self, account_id: &AccountId) -> Result<Vec<(String, bool)>> {
+        let mut statement = self.conn.prepare(
+            r#"SELECT kind_json FROM pending_operations WHERE account_id=?1
+               AND state='pending' AND kind_json LIKE '{"SetPin":%' ORDER BY id"#,
+        )?;
+        let rows = statement.query_map(params![account_id.0], |row| row.get::<_, String>(0))?;
+        let mut changes = Vec::new();
+        for row in rows {
+            if let Ok(OperationKind::SetPin { id, pinned }) = serde_json::from_str(&row?) {
+                changes.push((id, pinned));
+            }
+        }
+        Ok(changes)
     }
 
     fn load_due(&mut self, account_id: &AccountId, now: i64) -> Result<LoadedOperations> {
@@ -1026,6 +1070,36 @@ fn set_private_permissions(_path: &std::path::Path) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deferred_pins_overlay_a_snapshot_in_submission_order_per_account() {
+        let conn = Connection::open_in_memory().unwrap();
+        OperationDb::initialize_schema(&conn).unwrap();
+        let mut db = OperationDb::with_connection(conn);
+        let account = AccountId("account-a".into());
+        let pin = |pinned| OperationKind::SetPin {
+            id: "message-1".into(),
+            pinned,
+        };
+        let first = db.enqueue_at(account.clone(), pin(true), 1).unwrap();
+        db.defer(first.id, 1, 60, "offline").unwrap();
+        db.enqueue_at(AccountId("account-b".into()), pin(true), 2)
+            .unwrap();
+        db.enqueue_at(account.clone(), pin(false), 3).unwrap();
+        assert!(db.load_due(&account, 10).unwrap().ready.is_empty());
+        let changes = db.pending_pins(&account).unwrap();
+        assert_eq!(
+            changes,
+            vec![("message-1".into(), true), ("message-1".into(), false)]
+        );
+        let mut snapshot = crate::providers::MessagePins {
+            ids: vec!["message-1".into(), "message-2".into()],
+            ..Default::default()
+        };
+        snapshot.reconcile(changes);
+        assert_eq!(snapshot.ids, ["message-2"]);
+        assert_eq!(db.load_due(&account, 60).unwrap().ready.len(), 2);
+    }
 
     #[test]
     fn operation_kind_round_trips_without_losing_targets() {

@@ -53,6 +53,7 @@ impl AviaryApp {
         self.calendar.force_reload();
         self.restore_pending_event_composes(window, cx);
         self.refresh_visible_contacts();
+        self.migrate_pins(&account_id);
         self.rehydrate_restored_messages(&account_id);
         // Each connected account owns an independent Inbox supervisor. Start
         // it even when the restored application view is Calendar or Settings.

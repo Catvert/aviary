@@ -1261,7 +1261,13 @@ impl AviaryApp {
     }
 
     fn load_more_messages(&mut self, cx: &mut Context<Self>) {
-        let message_count = self.mailbox.messages.len();
+        let message_count = if self.uses_unified_pagination() {
+            self.mailbox.messages.len()
+        } else {
+            self.mailbox
+                .pagination
+                .provider_offset(&self.mailbox.messages)
+        };
         if self.mailbox.search.results.is_some()
             || !self.mailbox.pagination.has_more
             || self.mailbox.pagination.loading_more
@@ -2051,8 +2057,10 @@ impl AviaryApp {
             .map(|a| a.provider)
             .unwrap_or(Provider::Microsoft);
         let tags = self.tags_by_account.get(&m.account_id);
+        let pin_label = self.gmail_pin_label(&account_id);
         m.tags
             .iter()
+            .filter(|key| Some(key.as_str()) != pin_label)
             .take(3)
             .map(|key| {
                 let (label, color, tag_id) = tags

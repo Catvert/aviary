@@ -434,6 +434,10 @@ fn detect_system_language() -> &'static str {
 pub struct Settings {
     #[serde(flatten)]
     pub global: GlobalSettings,
+    /// Attached when the main window starts. Startup normalization runs
+    /// before the UI and before its writer exist.
+    #[serde(skip)]
+    pub(super) store: Option<super::session_store::SessionStore>,
     pub accounts: HashMap<AccountId, AccountSettings>,
 }
 
@@ -975,13 +979,16 @@ pub struct AccountSettings {
     pub fetch_limit: usize,
     pub sender_history_limit: usize,
     pub auto_refresh_secs: u32,
-    /// Messages kept at the top of the message list, independently from the
-    /// provider's star/follow-up flag. Pinning is an Aviary presentation
-    /// preference because the public provider APIs don't expose a common
-    /// native pin state (Microsoft Graph only exposes `flag`).
+    /// Local pins on IMAP and shared mailboxes, last known state elsewhere.
     pub pinned_message_ids: Vec<String>,
+    /// None only for settings from before sync. Once captured, keep the
+    /// original ids until their upload is confirmed or the user unpins.
+    #[serde(default)]
+    pub legacy_pins: Option<Vec<String>>,
+    #[serde(default)]
+    pub gmail_pin_label: Option<String>,
     /// Messages hidden from the list until their deadline, newest deadline
-    /// last. Like [`Self::pinned_message_ids`] this is an Aviary-side state:
+    /// last. This is an Aviary-side state:
     /// no provider exposes a common "snooze" the three backends could share,
     /// and keeping the message where it is means its id never changes — which
     /// an IMAP move would not guarantee, `UID MOVE` minting a new one and the
@@ -1026,6 +1033,8 @@ impl Default for AccountSettings {
             sender_history_limit: 5,
             auto_refresh_secs: 60,
             pinned_message_ids: Vec::new(),
+            legacy_pins: Some(Vec::new()),
+            gmail_pin_label: None,
             snoozed_messages: Vec::new(),
             pinned_folder_ids: Vec::new(),
             expanded_folder_ids: Vec::new(),
@@ -1298,6 +1307,14 @@ impl Settings {
     }
 
     pub fn save(&self) {
+        if let Some(store) = &self.store {
+            store.save_settings(self);
+        } else {
+            self.store_file();
+        }
+    }
+
+    pub(super) fn store_file(&self) {
         let Some(path) = Self::path() else { return };
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -1366,6 +1383,18 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"second");
         assert!(!path.with_extension("json.tmp").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_legacy_settings_require_pin_migration() {
+        let mut legacy = serde_json::to_value(AccountSettings::default()).unwrap();
+        legacy.as_object_mut().unwrap().remove("legacy_pins");
+        legacy.as_object_mut().unwrap().remove("gmail_pin_label");
+        legacy["pinned_message_ids"] = serde_json::json!(["message-1"]);
+        let restored: AccountSettings = serde_json::from_value(legacy).unwrap();
+        assert_eq!(restored.legacy_pins, None);
+        assert_eq!(restored.pinned_message_ids, ["message-1"]);
+        assert_eq!(AccountSettings::default().legacy_pins, Some(Vec::new()));
     }
 
     #[test]

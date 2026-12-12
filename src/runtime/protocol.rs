@@ -71,6 +71,7 @@ impl SearchScope {
 pub enum MessageMutationKind {
     Delete,
     Move,
+    SetPin(bool),
     SetFlag(bool),
     MarkRead(bool),
 }
@@ -340,6 +341,11 @@ pub enum Cmd {
         scope: SearchScope,
         limit: usize,
     },
+    SetPin {
+        account_id: AccountId,
+        id: String,
+        pinned: bool,
+    },
     SetFlag {
         account_id: AccountId,
         id: String,
@@ -590,6 +596,7 @@ impl Cmd {
             self,
             Self::DeleteMessage { .. }
                 | Self::MoveMessage { .. }
+                | Self::SetPin { .. }
                 | Self::SetFlag { .. }
                 | Self::MarkRead { .. }
                 | Self::AddTag { .. }
@@ -705,6 +712,12 @@ pub enum Evt {
         account_id: AccountId,
         folder_id: Option<String>,
         messages: Vec<MessageHeader>,
+    },
+    MessagePins {
+        account_id: AccountId,
+        folder_id: Option<String>,
+        pins: crate::providers::MessagePins,
+        pending: Vec<(String, bool)>,
     },
     MessageChanges {
         account_id: AccountId,
@@ -1156,6 +1169,7 @@ impl Evt {
             | Self::UnifiedCachedMessages { .. }
             | Self::UnifiedMoreMessages { .. }
             | Self::NewMessages { .. }
+            | Self::MessagePins { .. }
             | Self::MessageChanges { .. }
             | Self::MessageOpened { .. }
             | Self::CachedMessageOpened { .. }
@@ -1255,6 +1269,7 @@ impl Evt {
             | Self::UnifiedCachedMessages { .. }
             | Self::UnifiedMoreMessages { .. }
             | Self::NewMessages { .. }
+            | Self::MessagePins { .. }
             | Self::MessageChanges { .. }
             | Self::MessageOpened { .. }
             | Self::CachedMessageOpened { .. }
@@ -1409,6 +1424,7 @@ impl Evt {
             | Self::UnifiedCachedMessages { .. }
             | Self::UnifiedMoreMessages { .. }
             | Self::NewMessages { .. }
+            | Self::MessagePins { .. }
             | Self::MessageChanges { .. }
             | Self::MessageOpened { .. }
             | Self::CachedMessageOpened { .. }
@@ -1453,6 +1469,7 @@ impl Evt {
             | Self::ConversationTotals { account_id, .. }
             | Self::MoreMessages { account_id, .. }
             | Self::NewMessages { account_id, .. }
+            | Self::MessagePins { account_id, .. }
             | Self::MessageChanges { account_id, .. }
             | Self::MessageOpened { account_id, .. }
             | Self::CachedMessageOpened { account_id, .. }

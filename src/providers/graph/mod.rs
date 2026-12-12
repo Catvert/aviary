@@ -322,6 +322,7 @@ pub use messages::{
     mark_read, move_message, note_last_action, save_draft, search, send_mail, send_mail_tracked,
     send_reply, set_flag, sync_folder_messages, OutgoingMessage,
 };
+pub(crate) use messages::{message_pins, set_pin};
 pub use people::list_people;
 pub use tags::{
     add_tag_to_message, create_tag, delete_tag, list_messages_tagged, list_tags,

@@ -52,6 +52,61 @@ fn well_known_name(id: &str) -> Option<&'static str> {
         .map(|(_, alias)| *alias)
 }
 
+// This name is a stable cross-device protocol identifier, independent of locale.
+pub(super) const PIN_LABEL: &str = "Aviary-Pinned-v1";
+
+async fn find_pin_label(client: &reqwest::Client, token: &str) -> Result<Option<String>> {
+    let response = client
+        .get(format!("{BASE}/users/me/labels"))
+        .bearer_auth(token)
+        .send()
+        .await?;
+    let list: LabelList = check_status(response, "list pin labels")
+        .await?
+        .json()
+        .await?;
+    Ok(list
+        .labels
+        .into_iter()
+        .find(|l| l.label_type == "user" && l.name == PIN_LABEL)
+        .map(|l| l.id))
+}
+
+pub(super) async fn pin_label(
+    client: &reqwest::Client,
+    token: &str,
+    create: bool,
+) -> Result<Option<String>> {
+    let existing = find_pin_label(client, token).await?;
+    if existing.is_some() || !create {
+        return Ok(existing);
+    }
+    let response = client
+        .post(format!("{BASE}/users/me/labels"))
+        .bearer_auth(token)
+        .json(&json!({
+            "name": PIN_LABEL,
+            "labelListVisibility": "labelHide",
+            "messageListVisibility": "hide",
+        }))
+        .send()
+        .await?;
+    // Two installations can pin their first message at the same time.
+    if matches!(
+        response.status(),
+        reqwest::StatusCode::CONFLICT | reqwest::StatusCode::BAD_REQUEST
+    ) {
+        if let Some(id) = find_pin_label(client, token).await? {
+            return Ok(Some(id));
+        }
+    }
+    let label: Label = check_status(response, "create pin label")
+        .await?
+        .json()
+        .await?;
+    Ok(Some(label.id))
+}
+
 fn should_surface(label: &Label) -> bool {
     if label.label_type == "system" {
         // Supported system folders are useful regardless of Gmail's sidebar
@@ -59,9 +114,10 @@ fn should_surface(label: &Label) -> bool {
         // consulted here: it controls badges on messages, not the folder list.
         return well_known_name(&label.id).is_some();
     }
-    !label
-        .label_list_visibility
-        .eq_ignore_ascii_case("labelHide")
+    label.name != PIN_LABEL
+        && !label
+            .label_list_visibility
+            .eq_ignore_ascii_case("labelHide")
 }
 
 pub async fn list_folders(client: &reqwest::Client, access_token: &str) -> Result<Vec<MailFolder>> {
@@ -284,6 +340,15 @@ mod tests {
     fn unsupported_system_labels_stay_hidden() {
         assert!(!should_surface(&label("CHAT", "system", "labelShow")));
         assert!(!should_surface(&label("UNREAD", "system", "labelShow")));
+    }
+
+    #[test]
+    fn internal_pin_label_never_becomes_a_folder() {
+        assert!(!should_surface(&label(
+            super::PIN_LABEL,
+            "user",
+            "labelShow"
+        )));
     }
 
     #[test]

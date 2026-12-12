@@ -126,6 +126,7 @@ impl AviaryApp {
         self.mailbox.messages_loaded = true;
         let limit = self.fetch_limit(&account_id);
         let has_more = messages.len() >= limit;
+        self.mailbox.pagination.extra_pins.clear();
         self.mailbox
             .messages
             .retain(|message| message.account_id != account_id);
@@ -185,6 +186,7 @@ impl AviaryApp {
         self.mailbox.messages_loaded = true;
         let limit = self.fetch_limit(&account_id);
         let has_more = messages.len() >= limit;
+        self.mailbox.pagination.extra_pins.clear();
         self.mailbox
             .messages
             .retain(|message| message.account_id != account_id);
@@ -208,6 +210,9 @@ impl AviaryApp {
             || self.mailbox.selected_folder_id != folder_id
         {
             return;
+        }
+        for header in &messages {
+            self.mailbox.pagination.extra_pins.remove(&header.id);
         }
         util::dedup_append(&mut self.mailbox.messages, messages);
         self.mailbox.pagination.has_more = has_more;
@@ -319,6 +324,38 @@ impl AviaryApp {
         let mut seen = std::collections::HashSet::new();
         new.retain(|message| seen.insert((message.account_id.clone(), message.id.clone())));
         self.mailbox.messages = new;
+        self.update_tray_unread();
+    }
+
+    pub(super) fn on_message_pins(
+        &mut self,
+        account_id: AccountId,
+        folder_id: Option<String>,
+        mut pins: crate::providers::MessagePins,
+        pending: Vec<(String, bool)>,
+    ) {
+        self.merge_pins(&account_id, &mut pins, pending);
+        if !self.event_relevant(&account_id) || self.mailbox.selected_folder_id != folder_id {
+            return;
+        }
+        let single = !self.uses_unified_pagination();
+        let before = self.mailbox.messages.len();
+        pins.folder_headers.retain(|header| {
+            !self.optimistic_removal_origins.contains_key(&MessageRef {
+                account_id: account_id.clone(),
+                id: header.id.clone(),
+            })
+        });
+        util::dedup_append(&mut self.mailbox.messages, pins.folder_headers);
+        if single {
+            self.mailbox
+                .pagination
+                .extra_pins
+                .extend(self.mailbox.messages[before..].iter().map(|m| m.id.clone()));
+        }
+        self.mailbox
+            .messages
+            .sort_by_key(|m| std::cmp::Reverse(m.received));
         self.update_tray_unread();
     }
 
@@ -764,6 +801,18 @@ mod tests {
             conversation_id: None,
             internet_message_id: None,
         }
+    }
+
+    #[test]
+    fn a_pending_unpin_wins_over_a_late_pin_refresh() {
+        let mut pins = crate::providers::MessagePins {
+            ids: vec!["old".into(), "other".into()],
+            folder_headers: vec![header("a", "old", false)],
+            gmail_label: None,
+        };
+        pins.reconcile([("old".into(), false), ("new".into(), true)]);
+        assert_eq!(pins.ids, ["new", "other"]);
+        assert!(pins.folder_headers.is_empty());
     }
 
     #[test]

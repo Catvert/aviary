@@ -543,6 +543,90 @@ pub async fn send_reply(
     })
 }
 
+// One named MAPI property for all messages and installations. Never write
+// categories, follow-up flags, or Outlook's undocumented sorting properties.
+const PIN_PROPERTY: &str = "String {ecd8b997-c980-44a7-b136-9b77664b882b} Name AviaryPinned";
+
+fn pin_payload(pinned: bool) -> serde_json::Value {
+    serde_json::json!({
+        "singleValueExtendedProperties": [{
+            "id": PIN_PROPERTY, "value": if pinned { "1" } else { "0" }
+        }]
+    })
+}
+
+pub(crate) async fn set_pin(client: &Client<'_>, id: &str, pinned: bool) -> Result<()> {
+    let url = format!("{}/messages/{id}", client.root());
+    patch_json(client, &url, &pin_payload(pinned), "set pin").await
+}
+
+#[derive(Deserialize)]
+struct PinnedMessage {
+    #[serde(rename = "parentFolderId")]
+    folder: String,
+    #[serde(flatten)]
+    message: GraphMessage,
+}
+
+pub(crate) async fn message_pins(
+    client: &Client<'_>,
+    folder: Option<&str>,
+) -> Result<crate::providers::MessagePins> {
+    let filter = format!(
+        "singleValueExtendedProperties/Any(ep: ep/id eq '{PIN_PROPERTY}' and ep/value eq '1')"
+    );
+    let select = format!("{MESSAGE_SELECT},parentFolderId");
+    let mut request = client.get(format!("{}/messages", client.root())).query(&[
+        ("$filter", filter.as_str()),
+        ("$select", &select),
+        ("$top", "100"),
+    ]);
+    let mut rows = Vec::new();
+    loop {
+        let response = request.send().await?;
+        if !response.status().is_success() {
+            return Err(crate::providers::http_error(response, "graph list pins failed").await);
+        }
+        let page: GraphList<PinnedMessage> = response.json().await?;
+        rows.extend(page.value);
+        let Some(next) = page.next_link else { break };
+        request = client.get(next);
+    }
+    let mut pins = crate::providers::MessagePins::default();
+    if rows.is_empty() {
+        return Ok(pins);
+    }
+    // parentFolderId is always the opaque id, even for the inbox alias.
+    let inbox;
+    let folder = match folder {
+        Some(id) if id != "inbox" => id,
+        _ => {
+            #[derive(Deserialize)]
+            struct Folder {
+                id: String,
+            }
+            let response = client
+                .get(format!("{}/mailFolders/inbox?$select=id", client.root()))
+                .send()
+                .await?;
+            if !response.status().is_success() {
+                return Err(
+                    crate::providers::http_error(response, "graph pin folder failed").await,
+                );
+            }
+            inbox = response.json::<Folder>().await?.id;
+            &inbox
+        }
+    };
+    for row in rows {
+        pins.ids.push(row.message.id.clone());
+        if row.folder == folder {
+            pins.folder_headers.push(row.message.into());
+        }
+    }
+    Ok(pins)
+}
+
 pub async fn list_folder_messages(
     client: &Client<'_>,
     folder_id: Option<&str>,
@@ -1137,6 +1221,28 @@ mod tests {
     use super::{is_send_conflict, search_expression, GraphMessage, MESSAGE_SELECT};
     use crate::model::MessageHeader;
     use crate::search_query::SearchQuery;
+
+    #[test]
+    fn pin_and_unpin_only_update_the_same_named_property() {
+        for (pinned, value) in [(true, "1"), (false, "0")] {
+            assert_eq!(
+                super::pin_payload(pinned),
+                serde_json::json!({
+                    "singleValueExtendedProperties": [{"id": super::PIN_PROPERTY, "value": value}]
+                })
+            );
+        }
+        let row: super::PinnedMessage = serde_json::from_value(serde_json::json!({
+            "parentFolderId":"folder-a", "id":"message-1", "isRead":false,
+            "receivedDateTime":"2026-03-15T12:00:00Z", "categories":["Tag A"],
+            "flag":{"flagStatus":"flagged"}
+        }))
+        .unwrap();
+        assert_eq!(row.folder, "folder-a");
+        let header: MessageHeader = row.message.into();
+        assert_eq!(header.tags, ["Tag A"]);
+        assert!(header.is_flagged);
+    }
 
     /// A 412 on `/send` is Exchange's own assistants bumping the change key
     /// mid-flight; it proves the message was not submitted, so it is the one

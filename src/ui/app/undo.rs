@@ -423,6 +423,8 @@ impl AviaryApp {
         let action = match kind {
             MessageMutationKind::Delete => "delete",
             MessageMutationKind::Move => "move",
+            MessageMutationKind::SetPin(true) => "pin",
+            MessageMutationKind::SetPin(false) => "unpin",
             MessageMutationKind::SetFlag(true) => "flag",
             MessageMutationKind::SetFlag(false) => "unflag",
             MessageMutationKind::MarkRead(true) => "read",

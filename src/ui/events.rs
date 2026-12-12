@@ -258,7 +258,9 @@ impl AviaryApp {
                     // Mail arriving on an account that is not on screen still
                     // has to notify and to go through the block list:
                     // `on_new_messages` filters the *insertion* itself.
-                    Evt::NewMessages { .. } => self.account(aid).is_some(),
+                    Evt::NewMessages { .. } | Evt::MessagePins { .. } => {
+                        self.account(aid).is_some()
+                    }
                     // These two close a bulk batch (`BulkCompletions`) and
                     // carry the pin bookkeeping. Dropping them because the
                     // user switched account inside the undo window left the
@@ -399,6 +401,12 @@ impl AviaryApp {
                 folder_id,
                 messages,
             } => self.on_new_messages(account_id, folder_id, messages, cx),
+            Evt::MessagePins {
+                account_id,
+                folder_id,
+                pins,
+                pending,
+            } => self.on_message_pins(account_id, folder_id, pins, pending),
             Evt::MessageChanges {
                 account_id,
                 folder_id,

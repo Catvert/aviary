@@ -71,6 +71,17 @@ impl AviaryApp {
         cx: &mut Context<Self>,
     ) -> bool {
         log::debug!("durable mutation {operation_id} completed");
+        if let MessageMutationKind::SetPin(pinned) = kind {
+            self.finish_pin(
+                MessageRef {
+                    account_id,
+                    id: message_id,
+                },
+                pinned,
+                true,
+            );
+            return true;
+        }
         if matches!(
             kind,
             MessageMutationKind::Move | MessageMutationKind::Delete
@@ -95,6 +106,23 @@ impl AviaryApp {
         cx: &mut Context<Self>,
     ) {
         log::error!("durable mutation {operation_id} failed");
+        if let MessageMutationKind::SetPin(pinned) = kind {
+            let reference = MessageRef {
+                account_id,
+                id: message_id,
+            };
+            self.finish_pin(reference.clone(), pinned, false);
+            self.notify_message_mutation_error(
+                tr!("operation-failed", { error: error }),
+                kind,
+                &reference,
+                None,
+                window,
+                cx,
+            );
+            self.request_mailbox_refresh();
+            return;
+        }
         let reply =
             self.take_bulk_message_completion(&account_id, &message_id, kind, Some(error.clone()));
         let reference = MessageRef {
@@ -164,7 +192,7 @@ impl AviaryApp {
     ) {
         let reply =
             self.take_bulk_message_completion(&account_id, &id, MessageMutationKind::Delete, None);
-        self.set_message_pinned(&account_id, &id, false);
+        self.cache_pin(&account_id, &id, false);
         // A deleted message has nothing left to wake.
         if self.settings.unsnooze_message(&account_id, &id) {
             self.settings.save();

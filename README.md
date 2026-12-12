@@ -19,6 +19,16 @@ gaps listed under [Platforms](#platforms).
 - **Contacts**, offline mail cache (SQLite), durable outbox, French/English UI,
   optional offline spell checking and LanguageTool integration.
 
+### Pinned messages
+
+Aviary synchronizes pins across computers on each mailbox refresh. Microsoft
+365 stores a custom property on each message. Gmail uses a hidden label
+called `Aviary-Pinned-v1`. Leave this label in place to keep pins in sync.
+Outlook flags and Gmail stars are independent of Aviary pins.
+
+After upgrading, open Aviary on each computer that has local pins so they can
+be uploaded. IMAP accounts and shared Microsoft 365 mailboxes keep local pins.
+
 ## Platforms
 
 | | Linux | macOS | Windows |

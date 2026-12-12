@@ -1241,6 +1241,7 @@
   "undo-bulk-not-junk-completed": "%{count} message(s) moved back to the inbox",
   "runtime-error-cache": "Local cache: %{error}",
   "runtime-error-delete-message": "Delete: %{error}",
+  "runtime-error-pin": "Could not update pin. %{error}",
   "runtime-error-flag": "Flag: %{error}",
   "runtime-error-read-state": "Mark read/unread: %{error}",
   "runtime-error-folders-auth": "Folders (authentication): %{error}",

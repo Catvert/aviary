@@ -100,6 +100,13 @@ pub(super) fn sidebar_layout(
         .into_any_element()
 }
 
+/// Keep the latest click visible until all earlier replies have arrived.
+struct PendingPin {
+    confirmed: bool,
+    target: bool,
+    remaining: usize,
+}
+
 struct PendingActionNotification;
 
 /// A per-message state the user can toggle from a row, the reader, a shortcut
@@ -623,6 +630,8 @@ pub struct AviaryApp {
     /// outbox, due when the window closes, so quitting inside it loses
     /// nothing; while an entry remains here the notification's undo button
     /// can still take them back before any provider call.
+    pin_migration_started: HashSet<AccountId>,
+    pending_pins: HashMap<MessageRef, PendingPin>,
     pending_actions: HashMap<u64, PendingAction>,
     pending_action_seq: u64,
     /// Bulk actions waiting for their per-message provider replies.
@@ -692,7 +701,7 @@ pub struct AviaryApp {
 
 impl AviaryApp {
     pub fn new(
-        settings: Settings,
+        mut settings: Settings,
         external_requests: tokio::sync::mpsc::UnboundedReceiver<
             crate::single_instance::ExternalRequest,
         >,
@@ -704,6 +713,7 @@ impl AviaryApp {
         let session_fingerprint =
             serde_json::to_string(&restored_session).unwrap_or_else(|_| String::new());
         let session_store = super::session_store::SessionStore::spawn(session_fingerprint);
+        settings.store = Some(session_store.clone());
         let (cmd_tx, mut evt_rx) = runtime::spawn(
             settings.global.mail_cache_limit_mb,
             settings.global.languagetool.clone(),
@@ -1101,6 +1111,8 @@ impl AviaryApp {
             pending_forward_id: None,
             quick_actions: QuickActionState::default(),
             invitation_responses_in_flight: HashSet::new(),
+            pin_migration_started: HashSet::new(),
+            pending_pins: HashMap::new(),
             pending_actions: HashMap::new(),
             pending_action_seq: 0,
             bulk_completions: BulkCompletions::default(),
@@ -2001,6 +2013,163 @@ impl AviaryApp {
         message_id: &str,
         pinned: bool,
     ) {
+        if self.cache_pin(account_id, message_id, pinned) && self.syncs_pins(account_id) {
+            self.queue_pin(account_id, message_id, pinned);
+        }
+    }
+
+    fn syncs_pins(&self, account_id: &AccountId) -> bool {
+        self.account(account_id)
+            .is_some_and(|a| a.provider != Provider::Imap && a.shared_via.is_none())
+    }
+
+    pub(super) fn migrate_pins(&mut self, account_id: &AccountId) {
+        if !self.syncs_pins(account_id) {
+            return;
+        }
+        let settings = self.settings.account_mut(account_id);
+        if settings.legacy_pins.is_none() {
+            settings.legacy_pins = Some(settings.pinned_message_ids.clone());
+            self.settings.save();
+        }
+    }
+
+    fn upload_legacy_pins(
+        &mut self,
+        account_id: &AccountId,
+        remote: &[String],
+        pending: &[(String, bool)],
+    ) {
+        // Wait for a complete snapshot before writing. A second installation
+        // may already have migrated some of the very same messages.
+        let Some(legacy) = self.settings.account_mut(account_id).legacy_pins.as_mut() else {
+            return;
+        };
+        if legacy.is_empty() {
+            return;
+        }
+        let previous = legacy.len();
+        legacy.retain(|id| !remote.contains(id));
+        let missing = legacy.clone();
+        if previous != missing.len() {
+            self.settings.save();
+        }
+        // A permanent refusal keeps the local pin. Do not retry every minute.
+        if !self.pin_migration_started.insert(account_id.clone()) {
+            return;
+        }
+        for id in missing {
+            if pending.iter().any(|(queued, _)| queued == &id) {
+                continue;
+            }
+            let reference = MessageRef {
+                account_id: account_id.clone(),
+                id,
+            };
+            if !self.pending_pins.contains_key(&reference) {
+                self.queue_pin(account_id, &reference.id, true);
+            }
+        }
+    }
+
+    fn queue_pin(&mut self, account_id: &AccountId, id: &str, pinned: bool) {
+        let reference = MessageRef {
+            account_id: account_id.clone(),
+            id: id.to_owned(),
+        };
+        let pending = self
+            .pending_pins
+            .entry(reference.clone())
+            .or_insert(PendingPin {
+                confirmed: !pinned,
+                target: pinned,
+                remaining: 0,
+            });
+        pending.remaining += 1;
+        pending.target = pinned;
+        self.send(Cmd::SetPin {
+            account_id: reference.account_id,
+            id: reference.id,
+            pinned,
+        });
+    }
+
+    pub(super) fn finish_pin(&mut self, reference: MessageRef, pinned: bool, success: bool) {
+        let confirmed = if let Some(pending) = self.pending_pins.get_mut(&reference) {
+            if success {
+                pending.confirmed = pinned;
+            }
+            pending.remaining -= 1;
+            if pending.remaining > 0 {
+                return;
+            }
+            self.pending_pins.remove(&reference).unwrap().confirmed
+        } else {
+            // A durable operation can outlive the session that submitted it.
+            if success {
+                pinned
+            } else {
+                !pinned
+            }
+        };
+        let settings = self.settings.account_mut(&reference.account_id);
+        if let Some(legacy) = &mut settings.legacy_pins {
+            if legacy.contains(&reference.id) {
+                if !success {
+                    // A failed migration must never erase the old local pin.
+                    return;
+                }
+                legacy.retain(|id| id != &reference.id);
+                self.settings.save();
+            }
+        }
+        self.cache_pin(&reference.account_id, &reference.id, confirmed);
+    }
+
+    pub(super) fn merge_pins(
+        &mut self,
+        account_id: &AccountId,
+        pins: &mut crate::providers::MessagePins,
+        pending: Vec<(String, bool)>,
+    ) {
+        self.upload_legacy_pins(account_id, &pins.ids, &pending);
+        let legacy = self
+            .settings
+            .account_mut(account_id)
+            .legacy_pins
+            .iter()
+            .flatten()
+            .map(|id| (id.clone(), true));
+        pins.reconcile(
+            legacy.chain(pending).chain(
+                self.pending_pins
+                    .iter()
+                    .filter(|(r, _)| &r.account_id == account_id)
+                    .map(|(r, p)| (r.id.clone(), p.target)),
+            ),
+        );
+        let settings = self.settings.account_mut(account_id);
+        if settings.pinned_message_ids != pins.ids || settings.gmail_pin_label != pins.gmail_label {
+            settings.pinned_message_ids = std::mem::take(&mut pins.ids);
+            settings.gmail_pin_label = pins.gmail_label.take();
+            self.settings.save();
+        }
+    }
+
+    pub(super) fn gmail_pin_label(&self, account_id: &AccountId) -> Option<&str> {
+        self.settings
+            .accounts
+            .get(account_id)?
+            .gmail_pin_label
+            .as_deref()
+    }
+
+    pub(super) fn cache_pin(
+        &mut self,
+        account_id: &AccountId,
+        message_id: &str,
+        pinned: bool,
+    ) -> bool {
         let changed = if pinned {
             let ids = &mut self.settings.account_mut(account_id).pinned_message_ids;
             if ids.iter().any(|id| id == message_id) {
@@ -2010,6 +2179,9 @@ impl AviaryApp {
                 true
             }
         } else if let Some(settings) = self.settings.accounts.get_mut(account_id) {
+            if let Some(legacy) = &mut settings.legacy_pins {
+                legacy.retain(|id| id != message_id);
+            }
             let previous_len = settings.pinned_message_ids.len();
             settings.pinned_message_ids.retain(|id| id != message_id);
             settings.pinned_message_ids.len() != previous_len
@@ -2020,6 +2192,7 @@ impl AviaryApp {
             self.settings.save();
             self.invalidate_message_list();
         }
+        changed
     }
 
     /// Pins or unpins a whole conversation.
@@ -2054,6 +2227,11 @@ impl AviaryApp {
         };
         if let Some(new_id) = new_id {
             ids[position] = new_id.to_string();
+            if let Some(legacy) = &mut self.settings.account_mut(account_id).legacy_pins {
+                for id in legacy.iter_mut().filter(|id| id.as_str() == old_id) {
+                    *id = new_id.to_string();
+                }
+            }
             self.settings.save();
             self.invalidate_message_list();
         }

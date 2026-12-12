@@ -188,7 +188,10 @@ impl AviaryApp {
             .map(|a| a.provider)
             .unwrap_or(Provider::Microsoft);
         let available = self.tags_by_account.get(&aid).cloned().unwrap_or_default();
-        let current = m.tags.clone();
+        let mut current = m.tags.clone();
+        if let Some(label) = self.gmail_pin_label(&aid) {
+            current.retain(|key| key != label);
+        }
         let mid = m.header.id.clone();
         let entity = cx.entity();
         let offline = self.offline_accounts.contains(&aid);

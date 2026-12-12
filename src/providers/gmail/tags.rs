@@ -80,7 +80,7 @@ pub async fn list_tags(client: &reqwest::Client, access_token: &str) -> Result<V
     let mut tags: Vec<Tag> = list
         .labels
         .into_iter()
-        .filter(|l| l.label_type == "user")
+        .filter(|l| l.label_type == "user" && l.name != super::labels::PIN_LABEL)
         .map(|l| {
             // Gmail only sets `color` on labels the user colored (web UI or
             // us via `set_tag_color`); the UI derives one from the name

@@ -8,14 +8,19 @@
 //! `session.json` atomically. Snapshots that pile up while a write is in
 //! progress are coalesced: only the most recent one is kept.
 
-use super::settings::AppSession;
+// Pin reconciliation and preference edits both change settings.json. Keep
+// their snapshots ordered on this same writer, with a separate latest value
+// for each file and a single flush barrier at quit.
+use super::settings::{AppSession, Settings};
 use std::sync::mpsc;
 
 enum Req {
     Save(Box<AppSession>),
+    Settings(Box<Settings>),
     Flush(mpsc::Sender<()>),
 }
 
+#[derive(Debug, Clone)]
 pub(crate) struct SessionStore {
     tx: mpsc::Sender<Req>,
 }
@@ -36,6 +41,17 @@ impl SessionStore {
         let _ = self.tx.send(Req::Save(Box::new(session)));
     }
 
+    pub(super) fn save_settings(&self, settings: &Settings) {
+        let snapshot = Settings {
+            global: settings.global.clone(),
+            accounts: settings.accounts.clone(),
+            store: None,
+        };
+        if self.tx.send(Req::Settings(Box::new(snapshot))).is_err() {
+            log::error!("settings writer stopped");
+        }
+    }
+
     /// Blocks until every pending snapshot has been written. Only called on
     /// quit, where blocking the gpui thread briefly is acceptable.
     pub fn flush(&self) {
@@ -48,15 +64,20 @@ impl SessionStore {
 
 fn run(rx: mpsc::Receiver<Req>, mut fingerprint: String) {
     while let Ok(first) = rx.recv() {
-        let mut latest: Option<Box<AppSession>> = None;
+        let mut latest = None;
+        let mut settings = None;
         let mut flushes: Vec<mpsc::Sender<()>> = Vec::new();
-        let mut accept = |req: Req, latest: &mut Option<Box<AppSession>>| match req {
-            Req::Save(session) => *latest = Some(session),
+        let mut accept = |req: Req| match req {
+            Req::Save(session) => latest = Some(session),
+            Req::Settings(snapshot) => settings = Some(snapshot),
             Req::Flush(ack) => flushes.push(ack),
         };
-        accept(first, &mut latest);
+        accept(first);
         while let Ok(req) = rx.try_recv() {
-            accept(req, &mut latest);
+            accept(req);
+        }
+        if let Some(settings) = settings {
+            settings.store_file();
         }
         if let Some(session) = latest {
             match serde_json::to_string(&session) {
@@ -70,6 +91,42 @@ fn run(rx: mpsc::Receiver<Req>, mut fingerprint: String) {
         }
         for ack in flushes {
             let _ = ack.send(());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_snapshots_are_ordered_and_do_not_serialize_the_writer() {
+        let (tx, rx) = mpsc::channel();
+        let mut settings = Settings {
+            store: Some(SessionStore { tx }),
+            ..Settings::default()
+        };
+        let account = crate::model::AccountId("account-a".into());
+        settings
+            .account_mut(&account)
+            .pinned_message_ids
+            .push("message-1".into());
+        settings.save();
+        settings.account_mut(&account).pinned_message_ids.clear();
+        settings.save();
+        for expected in [1, 0] {
+            let Req::Settings(snapshot) = rx.try_recv().unwrap() else {
+                panic!("expected settings")
+            };
+            assert_eq!(
+                snapshot.accounts[&account].pinned_message_ids.len(),
+                expected
+            );
+            assert!(snapshot.store.is_none());
+            assert!(serde_json::to_value(&settings)
+                .unwrap()
+                .get("store")
+                .is_none());
         }
     }
 }

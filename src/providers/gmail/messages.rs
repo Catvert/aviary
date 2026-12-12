@@ -320,6 +320,95 @@ async fn mark_attachments_in_window(
     mark_attachment_hits(headers, &hits);
 }
 
+pub(crate) async fn set_pin(
+    client: &reqwest::Client,
+    token: &str,
+    id: &str,
+    pinned: bool,
+) -> Result<()> {
+    let Some(label) = super::labels::pin_label(client, token, pinned).await? else {
+        return Ok(());
+    };
+    if pinned {
+        super::tags::add_tag_to_message(client, token, id, &label).await
+    } else {
+        super::tags::remove_tag_from_message(client, token, id, &label).await
+    }
+}
+
+pub(crate) async fn message_pins(
+    client: &reqwest::Client,
+    token: &str,
+    folder: Option<&str>,
+) -> Result<crate::providers::MessagePins> {
+    let Some(label) = super::labels::pin_label(client, token, false).await? else {
+        return Ok(crate::providers::MessagePins::default());
+    };
+    let mut ids = Vec::new();
+    let mut next = None;
+    loop {
+        let mut request = client
+            .get(format!("{BASE}/users/me/messages"))
+            .bearer_auth(token)
+            .query(&[
+                ("labelIds", label.as_str()),
+                ("maxResults", "500"),
+                ("includeSpamTrash", "true"),
+            ]);
+        if let Some(page) = next {
+            request = request.query(&[("pageToken", page)]);
+        }
+        let response = check_status(request.send().await?, "list pins").await?;
+        let page: GmailListResponse = response.json().await?;
+        ids.extend(page.messages.into_iter().map(|message| message.id));
+        next = page.next_page_token;
+        if next.is_none() {
+            break;
+        }
+    }
+    let metadata = fetch_metadata(client, token, ids).await?;
+    let mut pins = pins_from_metadata(label, folder.unwrap_or("INBOX"), metadata);
+    mark_attachments_in_window(
+        client,
+        token,
+        pins.gmail_label.as_deref(),
+        None,
+        true,
+        &mut pins.folder_headers,
+    )
+    .await;
+    Ok(pins)
+}
+
+fn pins_from_metadata(
+    label: String,
+    folder: &str,
+    metadata: Vec<GmailMetadata>,
+) -> crate::providers::MessagePins {
+    let mut headers = Vec::new();
+    let mut confirmed = Vec::new();
+    for metadata in metadata {
+        let labels = &metadata.label_ids;
+        if !labels.contains(&label) {
+            continue;
+        }
+        confirmed.push(metadata.header.id.clone());
+        if labels_belong_to_folder(labels, folder)
+            && (matches!(folder, "SPAM" | "TRASH")
+                || !labels
+                    .iter()
+                    .any(|id| matches!(id.as_str(), "SPAM" | "TRASH")))
+        {
+            headers.push(metadata.header);
+        }
+    }
+    crate::providers::MessagePins {
+        ids: confirmed,
+        folder_headers: headers,
+        gmail_label: Some(label),
+    }
+}
+
 pub async fn list_folder_messages(
     client: &reqwest::Client,
     access_token: &str,
@@ -2262,6 +2351,28 @@ mod tests {
             unfold_header_value("Contact A <contact.a@example.test>"),
             "Contact A <contact.a@example.test>"
         );
+    }
+
+    #[test]
+    fn pins_span_the_account_but_extra_rows_respect_inbox_tabs_and_trash() {
+        let message = |id, labels: &[&str]| {
+            let raw = serde_json::json!({"id": id, "labelIds": labels});
+            super::GmailMetadata::from_message(serde_json::from_value(raw).unwrap())
+        };
+        let pins = super::pins_from_metadata(
+            "Label_1".into(),
+            "CATEGORY_PERSONAL",
+            vec![
+                message("a", &["INBOX", "CATEGORY_PERSONAL", "Label_1", "STARRED"]),
+                message("b", &["CATEGORY_PERSONAL", "Label_1"]),
+                message("c", &["INBOX", "CATEGORY_PERSONAL", "Label_1", "TRASH"]),
+                message("d", &["INBOX", "CATEGORY_PERSONAL", "STARRED"]),
+            ],
+        );
+        assert_eq!(pins.ids, ["a", "b", "c"]);
+        assert_eq!(pins.folder_headers.len(), 1);
+        assert_eq!(pins.folder_headers[0].id, "a");
+        assert!(pins.folder_headers[0].is_flagged);
     }
 
     #[test]

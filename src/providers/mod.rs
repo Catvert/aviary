@@ -68,6 +68,33 @@ pub struct MessagePage {
     pub next: Option<String>,
 }
 
+/// A complete account-wide snapshot. Folder headers let an old pin appear
+/// immediately, even when it is far beyond the first chronological page.
+#[derive(Debug, Default)]
+pub(crate) struct MessagePins {
+    pub ids: Vec<String>,
+    pub folder_headers: Vec<MessageHeader>,
+    pub gmail_label: Option<String>,
+}
+
+impl MessagePins {
+    pub fn reconcile(&mut self, changes: impl IntoIterator<Item = (String, bool)>) {
+        let mut ids = std::mem::take(&mut self.ids)
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>();
+        for (id, pinned) in changes {
+            if pinned {
+                ids.insert(id);
+            } else {
+                ids.remove(&id);
+            }
+        }
+        self.folder_headers
+            .retain(|header| ids.contains(&header.id));
+        self.ids = ids.into_iter().collect();
+    }
+}
+
 /// Online-meeting kind a user can attach when creating a calendar event.
 /// Mapped to `teamsForBusiness` on Graph and to a Google Meet
 /// `conferenceData.createRequest` on Google Calendar.
@@ -620,6 +647,22 @@ impl Session<'_> {
             Session::Graph { client, .. } => graph::delete_message(client, id).await,
             Session::Gmail { client, token } => gmail::delete_message(client, token, id).await,
             Session::Imap(imap) => imap::delete_message(imap, id).await,
+        }
+    }
+
+    pub async fn message_pins(&self, folder: Option<&str>) -> Result<MessagePins> {
+        match self {
+            Session::Graph { client, .. } => graph::message_pins(client, folder).await,
+            Session::Gmail { client, token } => gmail::message_pins(client, token, folder).await,
+            Session::Imap(_) => unreachable!("IMAP pins are local"),
+        }
+    }
+
+    pub async fn set_pin(&self, id: &str, pinned: bool) -> Result<()> {
+        match self {
+            Session::Graph { client, .. } => graph::set_pin(client, id, pinned).await,
+            Session::Gmail { client, token } => gmail::set_pin(client, token, id, pinned).await,
+            Session::Imap(_) => unreachable!("IMAP pins are local"),
         }
     }
 
