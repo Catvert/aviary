@@ -6,7 +6,7 @@
 //! (`message.categories: string[]`), not by id, so add/remove operations
 //! mutate that array via PATCH /me/messages/{id}.
 
-use super::{from_label, patch_json, Client, GraphList, GraphRecipient, BASE};
+use super::{from_label, patch_json, Client, GraphList, GraphRecipient};
 use crate::model::{AccountId, MessageHeader, Tag};
 use crate::providers::TagRename;
 use anyhow::{bail, Context, Result};
@@ -93,7 +93,7 @@ fn rgb_to_preset(rgb: u32) -> String {
 }
 
 pub async fn list_tags(client: &Client<'_>) -> Result<Vec<Tag>> {
-    let url = format!("{BASE}/me/outlook/masterCategories");
+    let url = format!("{root}/outlook/masterCategories", root = client.root());
     let resp = client.get(&url).send().await?;
     if !resp.status().is_success() {
         return Err(crate::providers::http_error(resp, "graph list categories failed").await);
@@ -123,7 +123,7 @@ async fn resolve_category_name(client: &Client<'_>, input: &str) -> String {
 }
 
 pub async fn create_tag(client: &Client<'_>, name: &str, color: Option<u32>) -> Result<Tag> {
-    let url = format!("{BASE}/me/outlook/masterCategories");
+    let url = format!("{root}/outlook/masterCategories", root = client.root());
     let preset = color
         .map(rgb_to_preset)
         .unwrap_or_else(|| "preset4".to_string());
@@ -195,7 +195,7 @@ async fn list_category_assignments(
 ) -> Result<Vec<CategoryAssignment>> {
     let escaped = category_name.replace('\'', "''");
     let filter = format!("categories/any(c:c eq '{escaped}')");
-    let mut next = Some(format!("{BASE}/me/messages"));
+    let mut next = Some(format!("{root}/messages", root = client.root()));
     let mut first_page = true;
     let mut assignments = Vec::new();
 
@@ -303,7 +303,7 @@ async fn rollback_category_rename(
 /// updatable on the master list; messages referencing the category pick the
 /// new color up immediately (they store the name only).
 pub async fn set_tag_color(client: &Client<'_>, id: &str, color: u32) -> Result<()> {
-    let url = format!("{BASE}/me/outlook/masterCategories/{id}");
+    let url = format!("{root}/outlook/masterCategories/{id}", root = client.root());
     patch_json(
         client,
         &url,
@@ -314,7 +314,7 @@ pub async fn set_tag_color(client: &Client<'_>, id: &str, color: u32) -> Result<
 }
 
 pub async fn delete_tag(client: &Client<'_>, id: &str) -> Result<()> {
-    let url = format!("{BASE}/me/outlook/masterCategories/{id}");
+    let url = format!("{root}/outlook/masterCategories/{id}", root = client.root());
     let resp = client.delete(&url).send().await?;
     if !resp.status().is_success() {
         return Err(crate::providers::http_error(resp, "graph delete category failed").await);
@@ -353,7 +353,7 @@ pub async fn remove_tag_from_message(
 }
 
 async fn fetch_categories(client: &Client<'_>, message_id: &str) -> Result<Vec<String>> {
-    let url = format!("{BASE}/me/messages/{message_id}");
+    let url = format!("{root}/messages/{message_id}", root = client.root());
     let resp = client
         .get(&url)
         .query(&[("$select", "categories")])
@@ -376,7 +376,7 @@ async fn set_categories(
     message_id: &str,
     categories: &[String],
 ) -> Result<()> {
-    let url = format!("{BASE}/me/messages/{message_id}");
+    let url = format!("{root}/messages/{message_id}", root = client.root());
     patch_json(
         client,
         &url,
@@ -462,7 +462,7 @@ pub async fn list_messages_tagged(
     let filter = format!("categories/any(c:c eq '{escaped}')");
     let top_s = top.to_string();
     let resp = client
-        .get(format!("{BASE}/me/messages"))
+        .get(format!("{root}/messages", root = client.root()))
         .query(&[
             ("$top", top_s.as_str()),
             ("$orderby", "receivedDateTime desc"),

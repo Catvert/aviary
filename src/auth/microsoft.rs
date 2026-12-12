@@ -4,8 +4,35 @@ use anyhow::{bail, Result};
 use chrono::{Duration, Utc};
 use serde::Deserialize;
 
-const SCOPE: &str =
+/// Scope requested at sign-in. Deliberately without the `.Shared` variants:
+/// they are only needed to open a shared mailbox, and asking every user for
+/// them would put one more permission on every consent screen — and in front
+/// of the admin of a tenant that pre-approved the app with the base set.
+pub const SCOPE: &str =
     "offline_access Mail.ReadWrite Mail.Send Calendars.ReadWrite People.Read User.Read";
+
+/// Scope of an account that opens shared mailboxes: the base set plus the
+/// delegated rights on mailboxes and calendars other users granted. Requested
+/// incrementally, when the first shared mailbox is added.
+pub const SHARED_SCOPE: &str = "offline_access Mail.ReadWrite Mail.Send Calendars.ReadWrite \
+     People.Read User.Read Mail.ReadWrite.Shared Mail.Send.Shared Calendars.ReadWrite.Shared";
+
+/// Whether a token set already carries the shared-mailbox rights.
+pub fn has_shared_scope(scope: &str) -> bool {
+    scope
+        .split_whitespace()
+        .any(|s| s == "Mail.ReadWrite.Shared")
+}
+
+/// The scope to send back on refresh: what was granted, the base scope for
+/// tokens that predate the field.
+pub fn effective_scope(scope: &str) -> &str {
+    if scope.trim().is_empty() {
+        SCOPE
+    } else {
+        scope
+    }
+}
 
 /// Default Aviary Azure AD app registration (multi-tenant + MSA, public client flows enabled).
 /// Users may override via Settings → Comptes → Configuration Azure when their tenant blocks
@@ -24,7 +51,6 @@ pub struct DeviceCodeStart {
     pub verification_uri: String,
     pub expires_in: i64,
     pub interval: i64,
-    pub message: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -32,6 +58,14 @@ struct TokenResponse {
     access_token: String,
     refresh_token: Option<String>,
     expires_in: i64,
+    scope: Option<String>,
+}
+
+impl TokenResponse {
+    // A successful response may grant only a subset of the requested rights.
+    fn granted_scope(&self, requested: &str) -> String {
+        self.scope.as_deref().unwrap_or(requested).to_owned()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -44,11 +78,12 @@ pub async fn start_device_code(
     client: &reqwest::Client,
     client_id: &str,
     tenant: &str,
+    scope: &str,
 ) -> Result<DeviceCodeStart> {
     let url = format!("{}/oauth2/v2.0/devicecode", authority(tenant));
     let resp = client
         .post(&url)
-        .form(&[("client_id", client_id), ("scope", SCOPE)])
+        .form(&[("client_id", client_id), ("scope", scope)])
         .send()
         .await?;
     if !resp.status().is_success() {
@@ -64,6 +99,7 @@ pub async fn poll_device_code(
     client_id: &str,
     tenant: &str,
     device_code: &str,
+    scope: &str,
 ) -> Result<Option<Tokens>> {
     let url = format!("{}/oauth2/v2.0/token", authority(tenant));
     let resp = match client
@@ -93,6 +129,7 @@ pub async fn poll_device_code(
         };
         return Ok(Some(Tokens {
             provider: Provider::Microsoft,
+            scope: tr.granted_scope(scope),
             access_token: tr.access_token,
             refresh_token: tr.refresh_token,
             expires_at: Utc::now() + Duration::seconds(tr.expires_in - 60),
@@ -100,6 +137,7 @@ pub async fn poll_device_code(
             client_secret: String::new(),
             tenant: tenant.to_string(),
             imap_config: None,
+            shared_mailboxes: Vec::new(),
         }));
     }
     let status = resp.status();
@@ -133,7 +171,9 @@ pub async fn refresh(
     client_id: &str,
     tenant: &str,
     refresh_token: &str,
+    scope: &str,
 ) -> Result<Tokens> {
+    let scope = effective_scope(scope);
     let url = format!("{}/oauth2/v2.0/token", authority(tenant));
     let resp = client
         .post(&url)
@@ -141,7 +181,7 @@ pub async fn refresh(
             ("grant_type", "refresh_token"),
             ("client_id", client_id),
             ("refresh_token", refresh_token),
-            ("scope", SCOPE),
+            ("scope", scope),
         ])
         .send()
         .await?;
@@ -160,6 +200,7 @@ pub async fn refresh(
     let tr: TokenResponse = resp.json().await?;
     Ok(Tokens {
         provider: Provider::Microsoft,
+        scope: tr.granted_scope(scope),
         access_token: tr.access_token,
         refresh_token: tr.refresh_token,
         expires_at: Utc::now() + Duration::seconds(tr.expires_in - 60),
@@ -167,5 +208,24 @@ pub async fn refresh(
         client_secret: String::new(),
         tenant: tenant.to_string(),
         imap_config: None,
+        shared_mailboxes: Vec::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn response_scope_takes_precedence_over_the_requested_scope() {
+        let mut response = TokenResponse {
+            access_token: String::new(),
+            refresh_token: None,
+            expires_in: 3600,
+            scope: Some(SCOPE.to_owned()),
+        };
+        assert!(!has_shared_scope(&response.granted_scope(SHARED_SCOPE)));
+        response.scope = None;
+        assert!(has_shared_scope(&response.granted_scope(SHARED_SCOPE)));
+    }
 }

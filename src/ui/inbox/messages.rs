@@ -391,6 +391,24 @@ fn build_list_entries(
     entries
 }
 
+fn search_entries(headers: Vec<&MessageHeader>) -> Vec<MsgEntry> {
+    // Search has its own total order. Folder day sections would
+    // re-sort relevance hits and hide rows under collapsed dates.
+    headers
+        .into_iter()
+        .map(|message| MsgEntry::Row {
+            reference: MessageRef {
+                account_id: message.account_id.clone(),
+                id: message.id.clone(),
+            },
+            time_only: false,
+            pinned: false,
+            section_end: false,
+            in_group: false,
+        })
+        .collect()
+}
+
 #[derive(PartialEq, Eq)]
 struct MessageListCacheKey {
     revision: u64,
@@ -425,11 +443,13 @@ impl AviaryApp {
         } else {
             self.address_book.search(&draft, SEARCH_CONTACT_SUGGESTIONS)
         };
+        let needle = draft.to_lowercase();
         let history: Vec<String> = self
             .mailbox
             .search
             .history
             .iter()
+            .filter(|query| query_empty || query.to_lowercase().contains(&needle))
             .take(SEARCH_HISTORY_SUGGESTIONS)
             .cloned()
             .collect();
@@ -495,8 +515,11 @@ impl AviaryApp {
         .constrain_width()
         .vertical_padding();
 
+        panel = self.add_search_options(panel, cx);
         panel = self.add_search_contacts(panel, query_empty, contacts, selected_index, cx);
-        panel = self.add_search_history(panel, history, contact_count, selected_index, cx);
+        if query_empty || !history.is_empty() {
+            panel = self.add_search_history(panel, history, contact_count, selected_index, cx);
+        }
         panel = self.add_search_operator_hints(panel, query_empty, cx);
 
         div()
@@ -552,6 +575,10 @@ impl AviaryApp {
                     .snoozed_until(&message.account_id, &message.id)
                     .is_some()
                     == snoozed_only
+            })
+            .filter(|message| {
+                self.mailbox.search.results.is_none()
+                    || self.mailbox.search.parsed.matches_state(message)
             })
             .filter(|message| !flagged_only || message.is_flagged)
             .filter(|message| {
@@ -842,6 +869,9 @@ impl AviaryApp {
 
     fn build_message_list_entries(&self) -> Vec<MsgEntry> {
         let headers = self.filtered_message_headers();
+        if self.mailbox.search.results.is_some() {
+            return search_entries(headers);
+        }
         let items = self.message_list_items(&headers);
         build_list_entries(
             &items,
@@ -1147,8 +1177,9 @@ impl AviaryApp {
                                     .truncate()
                                     .text_xs()
                                     .font_semibold()
-                                    .child(tr!("search-results", { query: self.mailbox.search.query.clone() })),
+                                    .child(tr!("search-results", { count: entries.len(), query: self.mailbox.search.query.clone() })),
                             )
+                            .when(search_in_flight && !entries.is_empty(), |row| row.child(Spinner::new().small()))
                             .child(
                                 Button::new("clear-search")
                                     .ghost()
@@ -1165,6 +1196,10 @@ impl AviaryApp {
                             ),
                     ),
                 )
+            })
+            .when(searching && !self.mailbox.search.unavailable.is_empty(), |el| {
+                el.child(div().px_3().py_1().text_xs().text_color(cx.theme().muted_foreground)
+                    .child(tr!("search-partial", { count: self.mailbox.search.unavailable.len() })))
             })
             .when(initial_loading, |el| {
                 el.child(
@@ -1706,7 +1741,7 @@ impl AviaryApp {
             });
         let pin_button = div()
             .id(gpui_kit::ElementId::Name(
-                format!("pin-top-{}", m.id).into(),
+                format!("pin-top-{context_scope}-{}-{}", aid.0, m.id).into(),
             ))
             .cursor_pointer()
             .child(
@@ -1735,7 +1770,9 @@ impl AviaryApp {
                 }
             });
         let star_button = div()
-            .id(gpui_kit::ElementId::Name(format!("star-{}", m.id).into()))
+            .id(gpui_kit::ElementId::Name(
+                format!("star-{context_scope}-{}-{}", aid.0, m.id).into(),
+            ))
             .cursor_pointer()
             .child(
                 gpui_kit::component::Icon::new(if is_flagged {
@@ -2268,106 +2305,108 @@ impl AviaryApp {
             }
         }
 
-        // Scope belongs in the panel rather than beside the field: it is a
-        // habit, set once, and a permanent control would crowd a pane that is
-        // often narrow.
-        {
-            let current = self.mailbox.search.scope;
-            let folder_label = self
-                .mailbox
-                .selected_folder_id
-                .as_deref()
-                .and_then(|id| {
-                    self.mailbox
-                        .folders_by_account
-                        .values()
-                        .flatten()
-                        .find(|folder| folder.id == id)
-                        .map(super::folders::folder_display_label)
-                })
-                .unwrap_or_else(|| tr!("folder-inbox"));
-            panel = panel.child(
-                v_flex()
-                    .w_full()
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .pt_1p5()
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .gap_2()
-                            .px_3()
-                            .py_1()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(theme.muted_foreground)
-                            .child(
-                                gpui_kit::component::Icon::new(IconName::Folder)
-                                    .xsmall()
-                                    .text_color(theme.muted_foreground),
-                            )
-                            .child(tr!("search-menu-scope")),
-                    )
-                    .child(
-                        h_flex().w_full().px_3().pb_1().gap_1().children(
-                            [
-                                (
-                                    MailSearchSort::Relevance,
-                                    tr!("search-sort-relevance"),
-                                    "search-sort-relevance",
-                                ),
-                                (
-                                    MailSearchSort::Date,
-                                    tr!("search-sort-date"),
-                                    "search-sort-date",
-                                ),
-                            ]
-                            .map(|(sort, label, id)| {
-                                let current_sort = self.mailbox.search.sort;
-                                Button::new(id)
-                                    .xsmall()
-                                    .label(label)
-                                    .when(current_sort == sort, |button| button.primary())
-                                    .when(current_sort != sort, |button| button.ghost())
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.set_mail_search_sort(sort, window, cx);
-                                    }))
-                            }),
-                        ),
-                    )
-                    .child(
-                        h_flex().w_full().px_3().pb_2().gap_1().children(
-                            [
-                                (
-                                    MailSearchScope::Everywhere,
-                                    tr!("search-scope-everywhere"),
-                                    "search-scope-everywhere",
-                                ),
-                                (
-                                    MailSearchScope::Folder,
-                                    tr!("search-scope-folder", { folder: folder_label.clone() }),
-                                    "search-scope-folder",
-                                ),
-                            ]
-                            .map(|(scope, label, id)| {
-                                Button::new(id)
-                                    .xsmall()
-                                    .label(label)
-                                    .when(current == scope, |button| button.primary())
-                                    .when(current != scope, |button| button.ghost())
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.set_mail_search_scope(scope, window, cx);
-                                    }))
-                            }),
-                        ),
-                    ),
-            );
-        }
-
-        // Operators are invisible unless they are shown somewhere. The hint
-        // only occupies the panel while the field is empty, so it never gets
         panel
+    }
+
+    fn add_search_options(&self, panel: OverlayPopover, cx: &mut Context<Self>) -> OverlayPopover {
+        let theme = cx.theme().clone();
+        let current = self.mailbox.search.scope;
+        let folder_label = self
+            .mailbox
+            .unified_selected_account
+            .as_ref()
+            .and_then(|account| self.mailbox.folders_by_account.get(account))
+            .and_then(|folders| {
+                let id = self.mailbox.selected_folder_id.as_deref()?;
+                folders
+                    .iter()
+                    .find(|folder| folder.id == id)
+                    .map(super::folders::folder_display_label)
+            })
+            .unwrap_or_else(|| tr!("folder-inbox"));
+        panel.child(
+            v_flex()
+                .w_full()
+                .pt_1p5()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py_1()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(theme.muted_foreground)
+                        .child(
+                            gpui_kit::component::Icon::new(IconName::Folder)
+                                .xsmall()
+                                .text_color(theme.muted_foreground),
+                        )
+                        .child(tr!("search-menu-scope")),
+                )
+                .child(
+                    h_flex().w_full().px_3().pb_1().gap_1().children(
+                        [
+                            (
+                                MailSearchSort::Relevance,
+                                tr!("search-sort-relevance"),
+                                "search-sort-relevance",
+                            ),
+                            (
+                                MailSearchSort::Date,
+                                tr!("search-sort-date"),
+                                "search-sort-date",
+                            ),
+                        ]
+                        .map(|(sort, label, id)| {
+                            let current_sort = self.mailbox.search.sort;
+                            Button::new(id)
+                                .xsmall()
+                                .label(label)
+                                .when(current_sort == sort, |button| button.primary())
+                                .when(current_sort != sort, |button| button.ghost())
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.set_mail_search_sort(sort, cx);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                        }),
+                    ),
+                )
+                .child(
+                    h_flex().w_full().px_3().pb_2().gap_1().children(
+                        [
+                            (
+                                MailSearchScope::Everywhere,
+                                tr!("search-scope-everywhere"),
+                                "search-scope-everywhere",
+                            ),
+                            (
+                                MailSearchScope::Folder,
+                                tr!("search-scope-folder", { folder: folder_label.clone() }),
+                                "search-scope-folder",
+                            ),
+                        ]
+                        .map(|(scope, label, id)| {
+                            Button::new(id)
+                                .xsmall()
+                                .label(label)
+                                .when(current == scope, |button| button.primary())
+                                .when(current != scope, |button| button.ghost())
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.set_mail_search_scope(scope, window, cx);
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                        }),
+                    ),
+                ),
+        )
     }
 
     /// Operator reminder, shown only while nothing has been typed: an operator
@@ -3171,6 +3210,24 @@ mod entry_tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn search_entries_keep_rank_across_dates_and_do_not_group_threads() {
+        let (new, mut old) = threaded_pair();
+        old.received -= chrono::Duration::days(7);
+        let entries = super::search_entries(vec![&old, &new]);
+        assert_eq!(entries.len(), 2);
+        let ids = rendered_references(&entries);
+        assert_eq!(ids[0].id, old.id);
+        assert_eq!(ids[1].id, new.id);
+        assert!(entries.iter().all(|entry| matches!(
+            entry,
+            MsgEntry::Row {
+                time_only: false,
+                ..
+            }
+        )));
     }
 
     /// Every message must render **once**. Two rows for the same message share

@@ -108,6 +108,9 @@ fn choice_button(button: Button, selected: bool) -> Button {
 struct AccountEditorState {
     display_name: Entity<InputState>,
     color: Entity<ColorPickerState>,
+    /// Address of a shared mailbox to open with this account. Only on a
+    /// Microsoft 365 account that is not itself a shared mailbox.
+    shared_mailbox: Option<Entity<InputState>>,
 }
 
 struct ThemeColorEditorState {
@@ -333,11 +336,28 @@ impl SettingsUi {
                 },
             )
             .detach();
+            let shared_mailbox = (matches!(account.provider, crate::model::Provider::Microsoft)
+                && account.shared_via.is_none())
+            .then(|| {
+                let input = cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder(tr!("settings-shared-mailbox-placeholder"))
+                });
+                let owner = account_id.clone();
+                cx.subscribe_in(&input, window, move |this, _, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        this.submit_shared_mailbox(&owner, cx);
+                    }
+                })
+                .detach();
+                input
+            });
             account_editors.insert(
                 account_id,
                 AccountEditorState {
                     display_name,
                     color,
+                    shared_mailbox,
                 },
             );
         }

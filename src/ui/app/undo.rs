@@ -1534,6 +1534,7 @@ impl AviaryApp {
                 account_id: header.account_id.clone(),
                 id: header.id.clone(),
             };
+            self.mailbox.search.protect_hit(&reference);
             self.optimistic_removal_origins.insert(reference, origin);
         }
         // Removed from a list row while it still lingers in the reader: it
@@ -1646,6 +1647,7 @@ impl AviaryApp {
         if same_search {
             if let Some(messages) = &mut self.mailbox.search.results {
                 restore_header(messages, removal.search);
+                self.sort_search_results();
             }
         }
         if let SenderHistoryState::Loaded { messages, .. } = &mut self.sender_history {

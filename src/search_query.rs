@@ -22,6 +22,8 @@ use chrono::{DateTime, NaiveDate, TimeZone, Utc};
 pub struct SearchQuery {
     /// Free text, searched across subject, sender and body.
     pub terms: Vec<String>,
+    /// A quoted final term must not turn into a prefix in the local index.
+    pub last_term_quoted: bool,
     pub from: Vec<String>,
     pub to: Vec<String>,
     pub subject: Vec<String>,
@@ -78,10 +80,21 @@ impl SearchQuery {
     pub fn parse(input: &str) -> Self {
         let mut query = Self::default();
         for token in tokenize(input) {
+            // Quoting the entire token escapes operator syntax too.
+            if token.len() > 1 && token.starts_with('"') && token.ends_with('"') {
+                let phrase = unquote(&token);
+                if !phrase.trim().is_empty() {
+                    query.last_term_quoted = true;
+                    push_term(&mut query.terms, phrase);
+                }
+                continue;
+            }
             let Some((key, value)) = split_operator(&token) else {
+                query.last_term_quoted = false;
                 push_term(&mut query.terms, token);
                 continue;
             };
+            let previous_terms = query.terms.len();
             let key = key.to_lowercase();
             let folded = fold_value(&value);
             if matches_key(&key, FROM_KEYS) {
@@ -92,12 +105,12 @@ impl SearchQuery {
                 push_term(&mut query.subject, value);
             } else if matches_key(&key, BEFORE_KEYS) {
                 match parse_date(&value) {
-                    Some(date) => query.before = Some(date),
+                    Some(date) => query.before = Some(query.before.unwrap_or(date).min(date)),
                     None => push_term(&mut query.terms, token),
                 }
             } else if matches_key(&key, AFTER_KEYS) {
                 match parse_date(&value) {
-                    Some(date) => query.after = Some(date),
+                    Some(date) => query.after = Some(query.after.unwrap_or(date).max(date)),
                     None => push_term(&mut query.terms, token),
                 }
             } else if matches_key(&key, HAS_KEYS) && matches_value(&folded, ATTACHMENT_VALUES) {
@@ -120,6 +133,9 @@ impl SearchQuery {
                 // Unrecognized operator: treat the whole token as text.
                 push_term(&mut query.terms, token);
             }
+            if query.terms.len() != previous_terms {
+                query.last_term_quoted = false;
+            }
         }
         query
     }
@@ -129,17 +145,46 @@ impl SearchQuery {
         *self == Self::default()
     }
 
-    /// Whether any operator was used, as opposed to plain words. Callers use
-    /// it to decide whether a backend needs the structured path at all.
-    pub fn has_operators(&self) -> bool {
-        !self.from.is_empty()
+    pub fn has_text(&self) -> bool {
+        !self.terms.is_empty()
+            || !self.from.is_empty()
             || !self.to.is_empty()
             || !self.subject.is_empty()
-            || self.before.is_some()
-            || self.after.is_some()
-            || self.has_attachment.is_some()
-            || self.is_read.is_some()
-            || self.is_flagged.is_some()
+    }
+
+    /// Score only evidence available in every account's headers. A provider
+    /// can match a recipient or a body beyond the preview, so a zero score
+    /// is still a valid hit. Metadata-only searches fall back to date.
+    pub fn relevance(&self, header: &MessageHeader) -> usize {
+        if self.terms.is_empty() && self.subject.is_empty() {
+            return 0;
+        }
+        let subject = fold_value(&header.subject);
+        let sender = fold_value(&header.from);
+        let preview = fold_value(&header.preview);
+        let mut score = 0;
+        for term in &self.terms {
+            let term = fold_value(term);
+            score += if subject == term {
+                12
+            } else if sender_match(&sender, &term) && term.contains('@') {
+                10
+            } else if subject.starts_with(&term) {
+                8
+            } else if subject.contains(&term) {
+                6
+            } else if sender.contains(&term) {
+                5
+            } else if preview.contains(&term) {
+                2
+            } else {
+                0
+            };
+        }
+        if self.subject.iter().any(|term| subject == fold_value(term)) {
+            score += 4;
+        }
+        score
     }
 
     /// Locally verifiable part of the query, applied to results from any
@@ -149,9 +194,17 @@ impl SearchQuery {
     /// inline images, IMAP `SEARCH` has no attachment predicate at all, Graph
     /// KQL ignores operators it fails to parse instead of erroring — so
     /// whatever came back is re-checked here against what was actually asked.
-    /// Text and recipients are not re-checked: a header carries no body, and
+    /// Free text and recipients are not re-checked: a header carries no body, and
     /// `to` is unknown for messages that were never opened.
     pub fn matches(&self, header: &MessageHeader) -> bool {
+        if !self.matches_state(header) {
+            return false;
+        }
+        self.matches_fields(header)
+    }
+
+    /// May change while a result list is on screen, including during undo.
+    pub fn matches_state(&self, header: &MessageHeader) -> bool {
         if let Some(has_attachment) = self.has_attachment {
             if header.has_attachments != has_attachment {
                 return false;
@@ -167,6 +220,10 @@ impl SearchQuery {
                 return false;
             }
         }
+        true
+    }
+
+    fn matches_fields(&self, header: &MessageHeader) -> bool {
         if let Some(before) = self.before {
             if header.received >= start_of_day(before) {
                 return false;
@@ -178,11 +235,21 @@ impl SearchQuery {
             }
         }
         if !self.from.is_empty() {
-            let sender = header.from.to_lowercase();
+            let sender = fold_value(&header.from);
             if !self
                 .from
                 .iter()
-                .all(|needle| sender.contains(&needle.to_lowercase()))
+                .all(|needle| sender_match(&sender, &fold_value(needle)))
+            {
+                return false;
+            }
+        }
+        if !self.subject.is_empty() {
+            let subject = fold_value(&header.subject);
+            if !self
+                .subject
+                .iter()
+                .all(|term| subject.contains(&fold_value(term)))
             {
                 return false;
             }
@@ -191,7 +258,22 @@ impl SearchQuery {
     }
 }
 
-fn start_of_day(date: NaiveDate) -> DateTime<Utc> {
+fn sender_match(sender: &str, term: &str) -> bool {
+    if term
+        .split_once('@')
+        .is_some_and(|(local, domain)| !local.is_empty() && domain.contains('.'))
+    {
+        // An address must match the actual mailbox, including its local part.
+        let address = sender
+            .rsplit_once('<')
+            .map_or(sender, |(_, address)| address.trim_end_matches('>'));
+        address.trim() == term.trim_matches(['<', '>']) || sender == term
+    } else {
+        sender.contains(term)
+    }
+}
+
+pub(crate) fn start_of_day(date: NaiveDate) -> DateTime<Utc> {
     Utc.from_utc_datetime(&date.and_hms_opt(0, 0, 0).expect("midnight is always valid"))
 }
 
@@ -231,6 +313,7 @@ fn fold_value(value: &str) -> String {
     value
         .to_lowercase()
         .chars()
+        .filter(|c| !('\u{300}'..='\u{36f}').contains(c))
         .map(|c| match c {
             'à' | 'â' | 'ä' => 'a',
             'é' | 'è' | 'ê' | 'ë' => 'e',
@@ -267,18 +350,6 @@ fn tokenize(input: &str) -> Vec<String> {
         tokens.push(current);
     }
     tokens
-        .into_iter()
-        .map(|token| {
-            // A token that is entirely quoted loses them here; an operator
-            // value keeps them until `split_operator` unquotes it.
-            if token.starts_with('"') && token.ends_with('"') && token.len() > 1 {
-                unquote(&token)
-            } else {
-                token
-            }
-        })
-        .filter(|token| !token.is_empty())
-        .collect()
 }
 
 /// Accepts `YYYY-MM-DD`, `DD/MM/YYYY` and `YYYY/MM/DD`, plus the relative
@@ -349,7 +420,7 @@ mod tests {
     fn plain_words_stay_free_text() {
         let query = SearchQuery::parse("contrat  maintenance ");
         assert_eq!(query.terms, vec!["contrat", "maintenance"]);
-        assert!(!query.has_operators());
+        assert!(query.has_text());
     }
 
     #[test]
@@ -431,6 +502,22 @@ mod tests {
         assert!(!SearchQuery::parse("est:suivi").matches(&header));
         assert!(SearchQuery::parse("de:contact-a").matches(&header));
         assert!(!SearchQuery::parse("de:autre").matches(&header));
+    }
+
+    #[test]
+    fn header_filters_fold_accents_but_keep_phrases_and_addresses_precise() {
+        let mut message = header();
+        message.subject = "Réunion du groupe".into();
+        message.from = "Équipe <contact-a@example.test>".into();
+        assert!(SearchQuery::parse(r#"de:equipe objet:"reunion du""#).matches(&message));
+        assert!(!SearchQuery::parse(r#"subject:"reunion groupe""#).matches(&message));
+        assert!(!SearchQuery::parse("from:a@example.test").matches(&message));
+        assert!(SearchQuery::parse("from:CONTACT-A@example.test").matches(&message));
+        let literal = SearchQuery::parse(r#""is:unread""#);
+        assert_eq!(literal.terms, ["is:unread"]);
+        assert_eq!(literal.is_read, None);
+        assert!(literal.last_term_quoted);
+        assert!(!SearchQuery::parse(r#""alpha" beta"#).last_term_quoted);
     }
 
     #[test]

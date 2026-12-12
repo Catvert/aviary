@@ -7,6 +7,19 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+/// A Microsoft 365 shared mailbox being added (Préférences → Comptes), keyed
+/// by its owner in `AviaryApp::shared_mailbox_requests`.
+pub enum SharedMailboxRequest {
+    /// Sent to the runtime: consent check, access check, registration.
+    Checking,
+    /// The owner has to grant the shared-mailbox rights, through the same
+    /// device-code page as a sign-in.
+    Consent {
+        user_code: String,
+        verification_uri: String,
+    },
+}
+
 pub enum AuthState {
     Idle,
     StartingMicrosoft,
@@ -77,6 +90,7 @@ pub struct MailSearchState {
     /// Identifies one submission, including a repeat of the same query.
     pub request_id: u64,
     pub query: String,
+    pub parsed: std::sync::Arc<crate::search_query::SearchQuery>,
     pub scope: crate::ui::settings::MailSearchScope,
     pub sort: crate::ui::settings::MailSearchSort,
     /// `None` while no search is running — which is not the same as a search
@@ -94,15 +108,27 @@ pub struct MailSearchState {
     /// What separates "still searching" from "found nothing": without it the
     /// list announced "no results" the instant a query was submitted, then
     /// filled in a second later.
-    pub pending: std::collections::HashSet<crate::model::AccountId>,
+    pub pending: HashSet<AccountId>,
+    pub unavailable: HashSet<AccountId>,
+    /// A delayed reply must not undo changes made to a displayed hit.
+    pub changed: HashSet<MessageRef>,
 }
 
 impl MailSearchState {
     pub(crate) fn begin(&mut self, query: String) {
         self.request_id = self.request_id.wrapping_add(1);
+        self.parsed = std::sync::Arc::new(crate::search_query::SearchQuery::parse(&query));
         self.query = query;
         self.results = Some(Vec::new());
+        self.changed.clear();
         self.pending.clear();
+        self.unavailable.clear();
+    }
+
+    pub(crate) fn protect_hit(&mut self, reference: &MessageRef) {
+        if self.pending.contains(&reference.account_id) {
+            self.changed.insert(reference.clone());
+        }
     }
 
     pub(crate) fn accepts_results(&self, request_id: u64, query: &str) -> bool {
@@ -220,8 +246,11 @@ impl MailboxState {
     /// with a search restored from the previous session.
     pub(crate) fn clear_search(&mut self) -> bool {
         self.search.query.clear();
+        self.search.parsed = Default::default();
+        self.search.changed.clear();
         self.search.results = None;
         self.search.pending.clear();
+        self.search.unavailable.clear();
         !self.messages_loaded
     }
 

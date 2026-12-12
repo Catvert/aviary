@@ -201,6 +201,7 @@ pub async fn get_me(auth: &ImapAuth<'_>) -> Result<Account> {
         display_name: auth.display_name.to_string(),
         tenant: auth.imap_host.to_string(),
         provider: Provider::Imap,
+        shared_via: None,
     })
 }
 
@@ -1083,58 +1084,78 @@ pub async fn search(
     limit: usize,
 ) -> Result<Vec<MessageHeader>> {
     let keys = search_command(&search_keys(query));
+    let filter_attachments = query.has_attachment.is_some();
     let scoped: Option<Vec<String>> = folder_id.map(|folder| resolve_folders(folder));
     with_session(auth, move |session| {
         let folders = match scoped {
             Some(folders) => folders,
-            // Account-wide: walk the mailbox list, inbox first so the most
-            // likely hits arrive even if the cap cuts the tail off.
+            // Prioritize common locations before applying the server
+            // round-trip budget, even if LIST returns them last.
             None => {
-                let mut names: Vec<String> = session
+                let mut folders: Vec<_> = session
                     .list(Some(""), Some("*"))
                     .context(tr!("technical-operation-failed", { operation: "LIST IMAP" }))?
                     .iter()
-                    .filter(|entry| {
-                        !entry
+                    .filter_map(|entry| {
+                        let attrs: Vec<_> = entry
                             .attributes()
                             .iter()
-                            .any(|attr| format!("{attr:?}").to_lowercase().contains("noselect"))
+                            .map(|attr| format!("{attr:?}").to_ascii_lowercase())
+                            .collect();
+                        if attrs.iter().any(|attr| attr.contains("noselect")) {
+                            return None;
+                        }
+                        let known = well_known_for(entry.name(), entry.delimiter(), &attrs);
+                        let priority = match known.map(|folder| folder.alias) {
+                            Some("inbox") => 0,
+                            Some("sentitems") => 1,
+                            Some("archive") => 2,
+                            Some("junkemail" | "deleteditems") => 4,
+                            _ => 3,
+                        };
+                        Some((priority, entry.name().to_owned()))
                     })
-                    .map(|entry| entry.name().to_string())
                     .collect();
-                names.sort_by_key(|name| !name.eq_ignore_ascii_case("INBOX"));
-                names.truncate(MAX_SEARCHED_FOLDERS);
-                names
+                folders.sort_unstable();
+                folders.dedup();
+                folders
+                    .into_iter()
+                    .take(MAX_SEARCHED_FOLDERS)
+                    .map(|(_, name)| name)
+                    .collect()
             }
         };
 
         let mut out: Vec<MessageHeader> = Vec::new();
+        let mut searched = false;
+        let mut last_error = None;
         for folder in folders {
-            if out.len() >= limit {
-                break;
-            }
             // One unreadable mailbox must not fail the whole search.
-            if session.select(&folder).is_err() {
+            if let Err(error) = session.select(&folder) {
+                last_error = Some(error);
                 continue;
             }
             let uids = match session.uid_search(&keys) {
                 Ok(uids) => uids,
                 Err(e) => {
-                    log::warn!("IMAP SEARCH failed in {folder}: {e}");
+                    last_error = Some(e);
                     continue;
                 }
             };
+            searched = true;
             if uids.is_empty() {
                 continue;
             }
             let mut sorted: Vec<u32> = uids.into_iter().collect();
             sorted.sort_by(|a, b| b.cmp(a));
-            sorted.truncate(limit);
-            let set = sorted
-                .iter()
-                .map(u32::to_string)
-                .collect::<Vec<_>>()
-                .join(",");
+            // IMAP has no attachment predicate. Give the local filter
+            // more than one page of candidates for this case.
+            sorted.truncate(if filter_attachments {
+                limit.saturating_mul(4)
+            } else {
+                limit
+            });
+            let set = sequence_set(&sorted);
             let fetches = session
                 .uid_fetch(&set, LISTING_FETCH)
                 .context(tr!("technical-operation-failed", { operation: "UID FETCH (search)" }))?;
@@ -1144,8 +1165,13 @@ pub async fn search(
                     .filter_map(|f| message_header_from_fetch(&folder, f)),
             );
         }
-        out.sort_by_key(|h| std::cmp::Reverse(h.received));
-        out.truncate(limit);
+        if let Some(error) = last_error.filter(|_| !searched) {
+            return Err(error.into());
+        }
+        // Every searched folder competes for the same page. Truncating
+        // inside the loop lets a busy inbox hide all sent messages.
+        out.sort_by(|a, b| b.received.cmp(&a.received).then_with(|| a.id.cmp(&b.id)));
+        // The runtime verifies predicates before applying the final limit.
         Ok(out)
     })
     .await

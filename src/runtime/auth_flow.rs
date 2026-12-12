@@ -1,12 +1,10 @@
-use super::{AuthOwned, BgAccount, BgGlobal, Evt};
+use super::{AuthOwned, BgAccount, BgAccountSpec, BgGlobal, Evt};
 use crate::auth::{self, ImapConfig, Tokens};
 use crate::model::{AccountId, Provider};
 use crate::providers::{ImapAuth, Session};
 use chrono::{Duration, Utc};
-use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use tokio::sync::{Mutex, RwLock, Semaphore};
 
 /// Force-refresh `tokens` if the stored `access_token` is expired or close
 /// to expiring. We do this proactively at resume time because cached access
@@ -20,30 +18,40 @@ async fn ensure_fresh_token(global: &BgGlobal, tokens: &mut Tokens) -> anyhow::R
         Some(rt) => rt,
         None => return Ok(()), // no refresh possible — let /me fail with a clear error
     };
-    let new = match tokens.provider {
+    let mut new = match tokens.provider {
         Provider::Microsoft => {
-            auth::microsoft::refresh(&global.http, &tokens.client_id, &tokens.tenant, &rt).await?
+            auth::microsoft::refresh(
+                &global.http,
+                &tokens.client_id,
+                &tokens.tenant,
+                &rt,
+                &tokens.scope,
+            )
+            .await?
         }
         Provider::Google => {
-            let mut t =
-                auth::google::refresh(&global.http, &tokens.client_id, &tokens.client_secret, &rt)
-                    .await?;
-            if t.refresh_token.is_none() {
-                t.refresh_token = Some(rt);
-            }
-            t
+            auth::google::refresh(&global.http, &tokens.client_id, &tokens.client_secret, &rt)
+                .await?
         }
         // IMAP has no refresh; the credentials never expire from our point of
         // view (a server-side password change is reported as a LOGIN failure
         // at the next call).
         Provider::Imap => return Ok(()),
     };
+    new.carry_over_from(tokens);
     *tokens = new;
     Ok(())
 }
 
 pub(super) async fn login_flow(global: Arc<BgGlobal>, client_id: String, tenant: String) {
-    let start = match auth::microsoft::start_device_code(&global.http, &client_id, &tenant).await {
+    let start = match auth::microsoft::start_device_code(
+        &global.http,
+        &client_id,
+        &tenant,
+        auth::microsoft::SCOPE,
+    )
+    .await
+    {
         Ok(s) => s,
         Err(e) => {
             global.emit(Evt::Error(e.to_string()));
@@ -53,7 +61,6 @@ pub(super) async fn login_flow(global: Arc<BgGlobal>, client_id: String, tenant:
     global.emit(Evt::DeviceCode {
         user_code: start.user_code.clone(),
         verification_uri: start.verification_uri.clone(),
-        message: start.message.clone(),
     });
     let _ = open::that(&start.verification_uri);
 
@@ -72,6 +79,7 @@ pub(super) async fn login_flow(global: Arc<BgGlobal>, client_id: String, tenant:
             &client_id,
             &tenant,
             &start.device_code,
+            auth::microsoft::SCOPE,
         )
         .await
         {
@@ -169,7 +177,7 @@ pub(super) async fn resume_session(
     stored_id: Option<AccountId>,
 ) {
     let provider = tokens.provider;
-    if let Err(failure) = try_resume_session(&global, tokens).await {
+    if let Err(failure) = try_resume_session(&global, tokens, None).await {
         emit_restore_error(&global, stored_id, provider, failure.message);
     }
 }
@@ -186,13 +194,13 @@ pub(super) async fn resume_session(
 /// server with a password it has already rejected.
 pub(super) async fn restore_stored_session(
     global: Arc<BgGlobal>,
-    tokens: Tokens,
+    mut tokens: Tokens,
     stored_id: Option<AccountId>,
 ) {
     let provider = tokens.provider;
     let mut attempt = 0usize;
     loop {
-        let failure = match try_resume_session(&global, tokens.clone()).await {
+        let failure = match try_resume_session(&global, tokens.clone(), stored_id.as_ref()).await {
             Ok(()) => return,
             Err(failure) => failure,
         };
@@ -203,6 +211,18 @@ pub(super) async fn restore_stored_session(
                 provider,
                 failure.message.clone(),
             );
+            // The owner's shared mailboxes cannot come up without it; list
+            // them as unavailable too, rather than have them vanish.
+            if let Some(owner) = &stored_id {
+                for mailbox in &tokens.shared_mailboxes {
+                    emit_restore_error(
+                        &global,
+                        Some(mailbox.account_id(owner)),
+                        provider,
+                        failure.message.clone(),
+                    );
+                }
+            }
         }
         if !failure.retryable {
             return;
@@ -216,12 +236,16 @@ pub(super) async fn restore_stored_session(
         tokio::time::sleep(pause).await;
         // Signed out, or signed in again by hand, while we were waiting.
         if let Some(id) = &stored_id {
-            if global.accounts.read().await.contains_key(id)
-                || !auth::list_persisted_accounts()
-                    .iter()
-                    .any(|(persisted, _)| persisted == id)
-            {
+            if global.accounts.read().await.contains_key(id) {
                 return;
+            }
+            // Retry with the file as it is now, not as it was at start-up:
+            // a shared mailbox removed from Settings meanwhile is no longer
+            // listed there, and the stale copy would bring it back (and save
+            // it back) as soon as the owner comes up.
+            match auth::load_tokens(id) {
+                Some(current) => tokens = current,
+                None => return,
             }
         }
     }
@@ -233,23 +257,11 @@ pub(super) async fn restore_stored_session(
 async fn try_resume_session(
     global: &Arc<BgGlobal>,
     mut tokens: Tokens,
+    stored_id: Option<&AccountId>,
 ) -> Result<(), RestoreFailure> {
     let global = global.clone();
     let provider = tokens.provider;
-    let (client_id, client_secret, tenant) = match provider {
-        Provider::Microsoft => (
-            tokens.client_id.clone(),
-            String::new(),
-            tokens.tenant.clone(),
-        ),
-        Provider::Google => (
-            tokens.client_id.clone(),
-            tokens.client_secret.clone(),
-            String::new(),
-        ),
-        // IMAP doesn't have OAuth client material; we keep these empty.
-        Provider::Imap => (String::new(), String::new(), String::new()),
-    };
+    let tenant = tokens.tenant.clone();
     // Refresh stale access tokens before calling /me. Without this, restarting
     // after >1h fails with "InvalidAuthenticationToken" because the cached
     // access_token has expired.
@@ -312,6 +324,20 @@ async fn try_resume_session(
         }
     };
     let id = account.id.clone();
+    if matches!(provider, Provider::Microsoft) {
+        super::shared_mailbox::adopt_previous_sign_in(&global, &id, &mut tokens).await;
+    }
+    // A restore can spend several network round trips in flight. A manual
+    // sign-in, logout or shared mailbox removal in that time must win.
+    if let Some(stored_id) = stored_id {
+        if global.account(&id).await.is_some() {
+            return Ok(());
+        }
+        let Some(current) = auth::load_tokens(stored_id) else {
+            return Ok(());
+        };
+        tokens.shared_mailboxes = current.shared_mailboxes;
+    }
     if let Err(e) = auth::save_tokens(&id, &tokens) {
         log::warn!("save tokens for {id}: {e:#}");
     }
@@ -325,40 +351,28 @@ async fn try_resume_session(
             *existing.tokens.write().await = tokens;
             *existing.imap_password.write().await = imap_password;
             global.emit(Evt::AccountReady(account));
-            tokio::spawn(super::operations::drain_account(existing));
+            tokio::spawn(super::operations::drain_account(existing.clone()));
+            super::shared_mailbox::register_all(&global, &existing).await;
         }
         return Ok(());
     }
 
-    let bg = Arc::new(BgAccount {
-        id: id.clone(),
-        provider,
-        tenant,
-        client_id,
-        client_secret,
-        info: RwLock::new(account.clone()),
-        tokens: RwLock::new(tokens),
-        logged_out: AtomicBool::new(false),
-        imap_password: RwLock::new(imap_password),
-        seen_ids: Mutex::new(HashSet::new()),
-        auto_refresh: Mutex::new(None),
-        mail_sync: Mutex::new(()),
-        operation_drain: Mutex::new(()),
-        operation_retry: Mutex::new(None),
-        global: global.clone(),
-        // Stay below Graph's nominal four concurrent Outlook requests. This
-        // gate is acquired by every actual HTTP attempt, including fan-outs
-        // hidden inside one provider operation.
-        graph_request_gate: Arc::new(crate::providers::graph::RequestGate::new(3)),
-        throttle_retry: Mutex::new(None),
-        // Coarsely bound concurrent provider operations as well as their
-        // individual HTTP requests. Gmail and IMAP also benefit from avoiding
-        // unbounded UI-triggered fan-outs.
-        mailbox_gate: Arc::new(Semaphore::new(3)),
-    });
+    let bg = Arc::new(BgAccount::new(
+        global.clone(),
+        BgAccountSpec {
+            id: id.clone(),
+            provider,
+            tenant,
+            info: account.clone(),
+            tokens,
+            imap_password,
+            shared: None,
+        },
+    ));
     global.accounts.write().await.insert(id, bg.clone());
     global.emit(Evt::AccountReady(account));
-    tokio::spawn(super::operations::drain_account(bg));
+    tokio::spawn(super::operations::drain_account(bg.clone()));
+    super::shared_mailbox::register_all(&global, &bg).await;
     Ok(())
 }
 
@@ -380,6 +394,39 @@ fn emit_restore_error(
 }
 
 pub(super) async fn logout(global: Arc<BgGlobal>, account_id: AccountId) {
+    // A shared mailbox has no credentials of its own: signing it out only
+    // forgets it, its owner stays signed in.
+    if let Some((owner, address)) = super::shared_mailbox::owner_of(&global, &account_id).await {
+        if let Err(error) = super::shared_mailbox::forget(&global, &owner, &address).await {
+            global.emit(Evt::Error(
+                tr!("auth-error-save-tokens", { error: format!("{error:#}") }).to_string(),
+            ));
+            return;
+        }
+        drop_account(&global, &account_id).await;
+        global.emit(Evt::LoggedOut { account_id });
+        return;
+    }
+    // …whereas signing out an owner takes its shared mailboxes along: they
+    // were opened with the credentials about to be deleted.
+    let shared_mailboxes = match global.account(&account_id).await {
+        Some(account) => {
+            // Stop additions before taking the snapshot of mailboxes to close.
+            account.logged_out.store(true, Ordering::Release);
+            account.tokens.read().await.shared_mailboxes.clone()
+        }
+        None => auth::load_tokens(&account_id)
+            .map(|tokens| tokens.shared_mailboxes)
+            .unwrap_or_default(),
+    };
+    for mailbox in shared_mailboxes {
+        let shared_id = mailbox.account_id(&account_id);
+        drop_account(&global, &shared_id).await;
+        global.emit(Evt::LoggedOut {
+            account_id: shared_id,
+        });
+    }
+
     let removed = {
         let mut accounts = global.accounts.write().await;
         if let Some(account) = accounts.get(&account_id) {
@@ -427,6 +474,28 @@ pub(super) async fn logout(global: Arc<BgGlobal>, account_id: AccountId) {
     global.emit(Evt::LoggedOut { account_id });
 }
 
+/// Unregisters a shared mailbox account and drops its local state. Its
+/// owner's credentials are left alone.
+async fn drop_account(global: &BgGlobal, account_id: &AccountId) {
+    let removed = {
+        let mut accounts = global.accounts.write().await;
+        if let Some(account) = accounts.get(account_id) {
+            account.logged_out.store(true, Ordering::Release);
+        }
+        accounts.remove(account_id)
+    };
+    if let Some(account) = removed {
+        if let Some(handle) = account.auto_refresh.lock().await.take() {
+            handle.abort();
+        }
+        if let Some(handle) = account.operation_retry.lock().await.take() {
+            handle.abort();
+        }
+    }
+    global.cache.purge_account(account_id.clone());
+    global.operations.purge_account(account_id.clone());
+}
+
 /// Drive the "Add IMAP account" flow. The UI hands us a fully-populated
 /// `ImapConfig` plus a password; we (1) test the connection by issuing a
 /// minimal `/me` against the IMAP server (which validates LOGIN) and only
@@ -467,6 +536,8 @@ pub(super) async fn imap_login_flow(global: Arc<BgGlobal>, config: ImapConfig, p
         client_secret: String::new(),
         tenant: String::new(),
         imap_config: Some(config),
+        scope: String::new(),
+        shared_mailboxes: Vec::new(),
     };
     if let Err(e) = auth::save_tokens(&id, &tokens) {
         global.emit(Evt::Error(

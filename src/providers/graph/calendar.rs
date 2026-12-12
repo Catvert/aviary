@@ -1,4 +1,4 @@
-use super::{from_label, Client, GraphList, GraphRecipient, BASE};
+use super::{from_label, Client, GraphList, GraphRecipient};
 use crate::model::{AccountId, CalendarEvent, InvitationResponse};
 use crate::providers::NewCalendarEvent;
 use anyhow::{bail, Result};
@@ -80,7 +80,7 @@ impl From<GraphEvent> for CalendarEvent {
 }
 
 pub async fn create_event(client: &Client<'_>, event: &NewCalendarEvent<'_>) -> Result<()> {
-    let url = format!("{BASE}/me/events");
+    let url = format!("{root}/events", root = client.root());
     let (start_str, end_str) = if event.all_day {
         (
             event.start.format("%Y-%m-%dT00:00:00").to_string(),
@@ -146,8 +146,9 @@ pub async fn respond_to_invitation(
         }
     };
     let url = format!(
-        "{BASE}/me/events/{}/{action}",
-        urlencoding::encode(event_id)
+        "{root}/events/{}/{action}",
+        urlencoding::encode(event_id),
+        root = client.root()
     );
     let payload = json!({
         "comment": "",
@@ -184,7 +185,11 @@ pub async fn update_event(
     event_id: &str,
     event: &NewCalendarEvent<'_>,
 ) -> Result<()> {
-    let url = format!("{BASE}/me/events/{}", urlencoding::encode(event_id));
+    let url = format!(
+        "{root}/events/{}",
+        urlencoding::encode(event_id),
+        root = client.root()
+    );
     let (start, end) = if event.all_day {
         (
             event.start.format("%Y-%m-%dT00:00:00").to_string(),
@@ -233,7 +238,11 @@ pub async fn update_event(
 }
 
 pub async fn delete_event(client: &Client<'_>, event_id: &str) -> Result<()> {
-    let url = format!("{BASE}/me/events/{}", urlencoding::encode(event_id));
+    let url = format!(
+        "{root}/events/{}",
+        urlencoding::encode(event_id),
+        root = client.root()
+    );
     let resp = client.delete(url).send().await.map_err(|error| {
         anyhow::anyhow!(crate::tr!("calendar-delete-error-network", {
             provider: "Microsoft Graph",
@@ -262,7 +271,11 @@ pub async fn move_event(
     end: DateTime<Utc>,
     all_day: bool,
 ) -> Result<()> {
-    let url = format!("{BASE}/me/events/{}", urlencoding::encode(event_id));
+    let url = format!(
+        "{root}/events/{}",
+        urlencoding::encode(event_id),
+        root = client.root()
+    );
     let (start, end) = if all_day {
         (
             start.format("%Y-%m-%dT00:00:00").to_string(),
@@ -310,7 +323,7 @@ pub async fn list_events(
     from: DateTime<Utc>,
     to: DateTime<Utc>,
 ) -> Result<Vec<CalendarEvent>> {
-    let url = format!("{BASE}/me/calendarView");
+    let url = format!("{root}/calendarView", root = client.root());
     let start = from.format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let end = to.format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let resp = client

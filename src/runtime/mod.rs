@@ -24,11 +24,13 @@ mod protocol;
 mod retry;
 mod send;
 mod sender_history;
+mod shared_mailbox;
 mod tags;
 
 pub use protocol::{
     AiEditRequest, Cmd, EventDraft, Evt, MessageMutationKind, OutgoingMail, QuickActionExecution,
-    QuickActionStep, RecipientUsage, SearchScope, UnifiedAccountPage,
+    QuickActionStep, RecipientUsage, SearchPhase, SearchScope, SharedMailboxProgress,
+    UnifiedAccountPage,
 };
 
 /// Handle for the background Tokio runtime, published for tasks outside that
@@ -143,10 +145,6 @@ pub(super) struct BgAccount {
     pub id: AccountId,
     pub provider: Provider,
     pub tenant: String,
-    pub client_id: String,
-    /// Google-only — empty for Microsoft. Required by Google's "Desktop app"
-    /// token endpoint even though it's bundled in the binary.
-    pub client_secret: String,
     pub info: RwLock<Account>,
     pub tokens: RwLock<Tokens>,
     /// Set before logout removes persisted credentials. In-flight tasks keep
@@ -182,6 +180,20 @@ pub(super) struct BgAccount {
     /// transport-level `graph_request_gate` separately limits the HTTP
     /// requests hidden inside those operations.
     pub mailbox_gate: Arc<Semaphore>,
+    /// Set on a Microsoft 365 shared mailbox: where it is reached and whose
+    /// credentials open it. Such an account's own `tokens` are never read.
+    pub shared: Option<SharedAccess>,
+}
+
+/// How a shared mailbox account reaches its mailbox.
+pub(super) struct SharedAccess {
+    /// SMTP address of the shared mailbox, the `{id}` of `/users/{id}`.
+    pub address: String,
+    /// The signed-in account whose delegated rights open it. Its tokens are
+    /// borrowed, never copied: Microsoft rotates the refresh token on use,
+    /// so a second copy would be invalidated by the first refresh of the
+    /// other.
+    pub owner: Arc<BgAccount>,
 }
 
 /// Owned credentials for one provider call. Constructed each time by
@@ -195,7 +207,48 @@ pub(super) enum AuthOwned {
     },
 }
 
+/// What tells one `BgAccount` from another; the rest is runtime state that
+/// starts out empty.
+pub(super) struct BgAccountSpec {
+    pub id: AccountId,
+    pub provider: Provider,
+    pub tenant: String,
+    pub info: Account,
+    pub tokens: Tokens,
+    pub imap_password: Option<String>,
+    pub shared: Option<SharedAccess>,
+}
+
 impl BgAccount {
+    pub(super) fn new(global: Arc<BgGlobal>, spec: BgAccountSpec) -> Self {
+        Self {
+            id: spec.id,
+            provider: spec.provider,
+            tenant: spec.tenant,
+            info: RwLock::new(spec.info),
+            tokens: RwLock::new(spec.tokens),
+            logged_out: AtomicBool::new(false),
+            imap_password: RwLock::new(spec.imap_password),
+            seen_ids: Mutex::new(HashSet::new()),
+            auto_refresh: Mutex::new(None),
+            mail_sync: Mutex::new(()),
+            operation_drain: Mutex::new(()),
+            operation_retry: Mutex::new(None),
+            global,
+            // Stay below Graph's nominal four concurrent Outlook requests.
+            // This gate is acquired by every actual HTTP attempt, including
+            // fan-outs hidden inside one provider operation. Graph throttles
+            // per app *and mailbox*, so a shared mailbox gets its own.
+            graph_request_gate: Arc::new(crate::providers::graph::RequestGate::new(3)),
+            throttle_retry: Mutex::new(None),
+            // Coarsely bound concurrent provider operations as well as their
+            // individual HTTP requests. Gmail and IMAP also benefit from
+            // avoiding unbounded UI-triggered fan-outs.
+            mailbox_gate: Arc::new(Semaphore::new(3)),
+            shared: spec.shared,
+        }
+    }
+
     pub(super) fn emit(&self, e: Evt) {
         self.global.emit(e);
     }
@@ -210,6 +263,7 @@ impl BgAccount {
                     &self.global.http,
                     token,
                     &self.graph_request_gate,
+                    self.shared.as_ref().map(|shared| shared.address.as_str()),
                 ),
                 tenant: &self.tenant,
             },
@@ -256,6 +310,11 @@ impl BgAccount {
         if self.logged_out.load(Ordering::Acquire) {
             anyhow::bail!(tr!("runtime-error-account-logged-out"));
         }
+        if let Some(shared) = &self.shared {
+            // Boxed: an async fn cannot recurse into itself unboxed. The
+            // owner is never itself a shared mailbox, so this is one level.
+            return Box::pin(shared.owner.ensure_auth()).await;
+        }
         if matches!(self.provider, Provider::Imap) {
             let config = {
                 let guard = self.tokens.read().await;
@@ -279,31 +338,32 @@ impl BgAccount {
                 .refresh_token
                 .clone()
                 .context(tr!("auth-error-refresh-token-missing"))?;
-            let new = match self.provider {
+            let mut new = match self.provider {
                 Provider::Microsoft => {
-                    auth::microsoft::refresh(&self.global.http, &self.client_id, &self.tenant, &rt)
-                        .await?
+                    auth::microsoft::refresh(
+                        &self.global.http,
+                        &guard.client_id,
+                        &guard.tenant,
+                        &rt,
+                        &guard.scope,
+                    )
+                    .await?
                 }
                 Provider::Google => {
-                    let mut t = auth::google::refresh(
+                    auth::google::refresh(
                         &self.global.http,
-                        &self.client_id,
-                        &self.client_secret,
+                        &guard.client_id,
+                        &guard.client_secret,
                         &rt,
                     )
-                    .await?;
-                    // Google often omits the refresh_token in the response — keep the
-                    // existing one so we can refresh again.
-                    if t.refresh_token.is_none() {
-                        t.refresh_token = Some(rt);
-                    }
-                    t
+                    .await?
                 }
                 Provider::Imap => unreachable!("IMAP path handled above"),
             };
             if self.logged_out.load(Ordering::Acquire) {
                 anyhow::bail!(tr!("runtime-error-account-logged-out"));
             }
+            new.carry_over_from(&guard);
             auth::save_tokens(&self.id, &new)?;
             *guard = new;
         }
@@ -424,6 +484,9 @@ async fn run(
             Cmd::Logout(account_id) => {
                 tokio::spawn(auth_flow::logout(global.clone(), account_id));
             }
+            Cmd::AddSharedMailbox { owner, address } => {
+                tokio::spawn(shared_mailbox::add(global.clone(), owner, address));
+            }
             Cmd::SetMailCacheLimit { limit_mb } => {
                 tokio::spawn(mail_cache::apply_limit(global.clone(), limit_mb));
             }
@@ -530,14 +593,23 @@ async fn run(
                 request_id,
                 account_id,
                 query,
+                parsed,
                 scope,
                 limit,
             } => {
-                global
-                    .spawn_on(&account_id, |acc| {
-                        mailbox::search_messages(acc, request_id, query, scope, limit)
-                    })
-                    .await;
+                if let Some(account) = global.account(&account_id).await {
+                    tokio::spawn(mailbox::search_messages(
+                        account, request_id, query, parsed, scope, limit,
+                    ));
+                } else {
+                    global.emit(Evt::SearchResults {
+                        request_id,
+                        account_id,
+                        query,
+                        messages: Vec::new(),
+                        phase: SearchPhase::Unavailable,
+                    });
+                }
             }
             Cmd::SetFlag {
                 account_id,

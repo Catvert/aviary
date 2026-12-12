@@ -979,43 +979,70 @@ impl CacheDb {
         scope: &SearchScope,
         limit: usize,
     ) -> Result<Vec<MessageHeader>> {
-        let Some(expression) = fts_match_expression(query) else {
+        if limit == 0 || query.is_empty() {
             return Ok(Vec::new());
+        }
+        let expression = fts_match_expression(query);
+        // FTS cannot drive a query composed solely of predicates. Scan only
+        // headers in scope in that case, never bodies. Punctuation alone must
+        // not accidentally select the entire mailbox.
+        // CROSS JOIN keeps the FTS hits as the outer loop even when
+        // SQLite also sees a selective-looking account index.
+        let (source, order) = match &expression {
+            Some(_) => (
+                "messages_fts f CROSS JOIN messages m ON m.rowid = f.rowid WHERE messages_fts MATCH ?1",
+                "bm25(messages_fts, 10.0, 4.0, 2.0, 1.0),",
+            ),
+            None if query.has_text() => return Ok(Vec::new()),
+            None => ("messages m WHERE ?1 IS NULL", ""),
         };
-        // Date and flag filters are applied in Rust, on the deserialized
-        // header, rather than through `json_extract` in SQL: the header is a
-        // JSON document, so a SQL-side filter would parse it a second time for
-        // every candidate row. Over-fetching then trimming keeps a filtered
-        // query from returning a near-empty page.
-        let over_fetch = if query.has_operators() {
-            limit.saturating_mul(4).max(limit)
+        // Filter before limiting. A single date or flag can exclude
+        // arbitrarily many high-ranking matches. Only sender and subject
+        // need the extra phrase check in Rust. Keep SQLite's top-N sort
+        // bounded for broad searches, especially filter-only queries.
+        let sql_limit = if query.from.is_empty() && query.subject.is_empty() {
+            limit as i64
         } else {
-            limit
+            -1
         };
-        // The folder restriction is an EXISTS rather than a join: a message
-        // can sit in several folders (Gmail labels), and joining would return
-        // it once per membership.
-        let mut statement = self.conn.prepare(
+        let account_filter = if account_id.is_some() {
+            "m.account_id = ?2"
+        } else {
+            "?2 IS NULL"
+        };
+        // EXISTS keeps a message with several Gmail labels from appearing
+        // more than once. Chrono stores UTC timestamps in RFC 3339 format.
+        let mut statement = self.conn.prepare(&format!(
             "SELECT m.account_id, m.header_json
-               FROM messages_fts f
-               JOIN messages m ON m.rowid = f.rowid
-              WHERE messages_fts MATCH ?1
-                AND (?2 IS NULL OR m.account_id = ?2)
+               FROM {source}
+                AND {account_filter}
                 AND (?3 IS NULL OR EXISTS (
                       SELECT 1 FROM folder_messages fm
                        WHERE fm.account_id = m.account_id
                          AND fm.message_id = m.message_id
                          AND fm.folder_id = ?3
                     ))
-              ORDER BY bm25(messages_fts, 10.0, 4.0, 2.0, 1.0)
-              LIMIT ?4",
-        )?;
+                AND json_valid(m.header_json)
+                AND (?4 IS NULL OR json_extract(m.header_json, '$.is_read') = ?4)
+                AND (?5 IS NULL OR json_extract(m.header_json, '$.is_flagged') = ?5)
+                AND (?6 IS NULL OR json_extract(m.header_json, '$.has_attachments') = ?6)
+                AND (?7 IS NULL OR json_extract(m.header_json, '$.received') >= ?7)
+                AND (?8 IS NULL OR json_extract(m.header_json, '$.received') < ?8)
+              ORDER BY {order} julianday(json_extract(m.header_json, '$.received')) DESC,
+                       m.account_id, m.message_id
+              LIMIT ?9"
+        ))?;
         let rows = statement.query_map(
             params![
                 expression,
                 account_id.map(|id| id.0.as_str()),
                 scope.folder().map(Self::folder_key),
-                over_fetch as i64
+                query.is_read,
+                query.is_flagged,
+                query.has_attachment,
+                query.after.map(|date| date.to_string()),
+                query.before.map(|date| date.to_string()),
+                sql_limit,
             ],
             |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
         )?;
@@ -1960,7 +1987,7 @@ fn fts_match_expression(query: &SearchQuery) -> Option<String> {
     let free: Vec<String> = query.terms.iter().filter_map(|term| phrase(term)).collect();
     let last = free.len().saturating_sub(1);
     for (index, phrase) in free.into_iter().enumerate() {
-        if index == last {
+        if index == last && !query.last_term_quoted && !phrase.contains('@') {
             clauses.push(format!("{phrase}*"));
         } else {
             clauses.push(phrase);
@@ -2659,6 +2686,58 @@ mod tests {
         );
         // A query made only of non-text filters cannot drive the index.
         assert!(match_expression("est:non-lu").is_none());
+    }
+
+    #[test]
+    fn filter_only_search_is_scoped_newest_first_and_filters_before_limiting() {
+        let mut db = test_db();
+        let account = AccountId("account-a".into());
+        let mut rows = Vec::new();
+        for n in 0..10 {
+            let mut item = header(&format!("m{n}"), "Alpha", "Contact A", "");
+            item.received += chrono::Duration::days(n);
+            item.is_flagged = n < 2;
+            rows.push(item);
+        }
+        db.store_headers(&account, None, &rows).unwrap();
+        assert_eq!(search_ids(&mut db, "is:flagged"), ["m1", "m0"]);
+        assert_eq!(search_ids(&mut db, "before:1970-01-02"), ["m0"]);
+        assert!(search_ids(&mut db, "is:unread").is_empty());
+        assert!(search_ids(&mut db, "-").is_empty());
+        let query = SearchQuery::parse("alpha is:flagged");
+        let filtered = db
+            .search(&query, Some(&account), &SearchScope::Account, 1)
+            .unwrap();
+        assert_eq!(filtered[0].id, "m1");
+        let query = SearchQuery::parse("is:flagged");
+        assert!(db
+            .search(&query, None, &SearchScope::Folder(Some("other".into())), 20)
+            .unwrap()
+            .is_empty());
+        assert!(db
+            .search(
+                &query,
+                Some(&AccountId("account-b".into())),
+                &SearchScope::Account,
+                20
+            )
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn quoted_terms_and_addresses_do_not_match_longer_prefixes() {
+        let mut db = test_db();
+        let account = AccountId("account-a".into());
+        db.store_headers(
+            &account,
+            None,
+            &[header("m", "Alpha", "Contact A <a@example.test>", "")],
+        )
+        .unwrap();
+        assert_eq!(search_ids(&mut db, "alp"), ["m"]);
+        assert!(search_ids(&mut db, r#""alp""#).is_empty());
+        assert!(search_ids(&mut db, "a@example.tes").is_empty());
     }
 
     #[test]

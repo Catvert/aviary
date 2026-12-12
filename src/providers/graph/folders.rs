@@ -1,4 +1,4 @@
-use super::{Client, GraphList, BASE};
+use super::{Client, GraphList};
 use crate::model::MailFolder;
 use anyhow::Result;
 use serde::Deserialize;
@@ -49,7 +49,7 @@ const WELL_KNOWN: &[&str] = &[
 ];
 
 pub async fn list_folders(client: &Client<'_>) -> Result<Vec<MailFolder>> {
-    let root_url = format!("{BASE}/me/mailFolders");
+    let root_url = format!("{root}/mailFolders", root = client.root());
 
     #[derive(Deserialize)]
     struct IdOnly {
@@ -58,7 +58,7 @@ pub async fn list_folders(client: &Client<'_>) -> Result<Vec<MailFolder>> {
     let well_known_handles: Vec<_> = WELL_KNOWN
         .iter()
         .map(|name| {
-            let url = format!("{BASE}/me/mailFolders/{name}");
+            let url = format!("{root}/mailFolders/{name}", root = client.root());
             client.get(&url).query(&[("$select", "id")]).send()
         })
         .collect();
@@ -82,7 +82,11 @@ pub async fn list_folders(client: &Client<'_>) -> Result<Vec<MailFolder>> {
         let collection = list_folder_collection(client, &url).await?;
         for folder in &collection {
             if folder.child_folder_count > 0 {
-                pending.push_back(format!("{BASE}/me/mailFolders/{}/childFolders", folder.id));
+                pending.push_back(format!(
+                    "{root}/mailFolders/{}/childFolders",
+                    folder.id,
+                    root = client.root()
+                ));
             }
         }
         graph_folders.extend(collection);
@@ -144,8 +148,8 @@ pub async fn create_folder(
     parent_id: Option<&str>,
 ) -> Result<MailFolder> {
     let url = match parent_id {
-        Some(p) => format!("{BASE}/me/mailFolders/{p}/childFolders"),
-        None => format!("{BASE}/me/mailFolders"),
+        Some(p) => format!("{root}/mailFolders/{p}/childFolders", root = client.root()),
+        None => format!("{root}/mailFolders", root = client.root()),
     };
     let resp = client
         .post(&url)
@@ -162,7 +166,7 @@ pub async fn create_folder(
 }
 
 pub async fn rename_folder(client: &Client<'_>, id: &str, new_name: &str) -> Result<()> {
-    let url = format!("{BASE}/me/mailFolders/{id}");
+    let url = format!("{root}/mailFolders/{id}", root = client.root());
     let resp = client
         .patch(&url)
         .json(&json!({ "displayName": new_name }))
@@ -175,7 +179,7 @@ pub async fn rename_folder(client: &Client<'_>, id: &str, new_name: &str) -> Res
 }
 
 pub async fn delete_folder(client: &Client<'_>, id: &str) -> Result<()> {
-    let url = format!("{BASE}/me/mailFolders/{id}");
+    let url = format!("{root}/mailFolders/{id}", root = client.root());
     let resp = client.delete(&url).send().await?;
     if !resp.status().is_success() {
         return Err(crate::providers::http_error(resp, "graph delete folder failed").await);

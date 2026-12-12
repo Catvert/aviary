@@ -1,5 +1,5 @@
 use super::attachments::fetch_attachments;
-use super::{from_label, patch_json, post_json, Client, GraphList, GraphRecipient, BASE};
+use super::{from_label, patch_json, post_json, Client, GraphList, GraphRecipient};
 use crate::model::{
     AccountId, Attachment, BodyFormat, CalendarInvitation, InlineImage, InvitationResponse,
     LastAction, Message, MessageHeader,
@@ -311,7 +311,7 @@ fn ext_for_mime(mime: &str) -> &'static str {
 }
 
 pub async fn send_mail(client: &Client<'_>, msg: &OutgoingMessage<'_>) -> Result<()> {
-    let url = format!("{BASE}/me/sendMail");
+    let url = format!("{root}/sendMail", root = client.root());
     let payload = serde_json::json!({
         "message": build_message_json(msg, true),
         "saveToSentItems": true,
@@ -383,7 +383,7 @@ fn is_send_conflict(error: &anyhow::Error) -> bool {
 }
 
 async fn send_draft_with_conflict_retry(client: &Client<'_>, draft_id: &str) -> Result<()> {
-    let url = format!("{BASE}/me/messages/{draft_id}/send");
+    let url = format!("{root}/messages/{draft_id}/send", root = client.root());
     let mut delays = SEND_CONFLICT_DELAYS.iter();
     loop {
         let error = match post_json(client, &url, &serde_json::json!({}), "sendDraft").await {
@@ -407,7 +407,10 @@ async fn finish_draft_send(
 ) -> Result<()> {
     let result: Result<()> = async {
         for attachment in &attachments {
-            let url = format!("{BASE}/me/messages/{draft_id}/attachments");
+            let url = format!(
+                "{root}/messages/{draft_id}/attachments",
+                root = client.root()
+            );
             post_json(client, &url, attachment, "addAttachment").await?;
         }
         send_draft_with_conflict_retry(client, draft_id).await
@@ -429,7 +432,7 @@ async fn finish_draft_send(
 pub async fn send_mail_tracked(client: &Client<'_>, msg: &OutgoingMessage<'_>) -> Result<SentIds> {
     let mut payload = build_message_json(msg, true);
     let attachments = take_attachments(&mut payload);
-    let url = format!("{BASE}/me/messages");
+    let url = format!("{root}/messages", root = client.root());
     let draft = post_draft(client, &url, &payload, "createDraft").await?;
     finish_draft_send(client, &draft.id, attachments).await?;
     Ok(SentIds {
@@ -449,7 +452,10 @@ pub async fn find_sent_copy_id(
         "internetMessageId eq '{}'",
         internet_message_id.replace('\'', "''")
     );
-    let url = format!("{BASE}/me/mailFolders/sentitems/messages");
+    let url = format!(
+        "{root}/mailFolders/sentitems/messages",
+        root = client.root()
+    );
     let resp = client
         .get(&url)
         .query(&[
@@ -483,7 +489,7 @@ pub async fn save_draft(
 ) -> Result<String> {
     let payload = build_message_json(msg, true);
     if let Some(id) = replace_id {
-        let url = format!("{BASE}/me/messages/{id}");
+        let url = format!("{root}/messages/{id}", root = client.root());
         let resp = client.patch(&url).json(&payload).send().await?;
         if !resp.status().is_success() {
             return Err(crate::providers::http_error(resp, "graph saveDraft (patch) failed").await);
@@ -491,7 +497,7 @@ pub async fn save_draft(
         // Graph keeps the same id on PATCH; reading the body is optional.
         Ok(id.to_string())
     } else {
-        let url = format!("{BASE}/me/messages");
+        let url = format!("{root}/messages", root = client.root());
         let resp = client.post(&url).json(&payload).send().await?;
         if !resp.status().is_success() {
             return Err(crate::providers::http_error(resp, "graph saveDraft failed").await);
@@ -516,11 +522,14 @@ pub async fn send_reply(
     reply_to_id: &str,
     msg: &OutgoingMessage<'_>,
 ) -> Result<SentIds> {
-    let url = format!("{BASE}/me/messages/{reply_to_id}/createReply");
+    let url = format!(
+        "{root}/messages/{reply_to_id}/createReply",
+        root = client.root()
+    );
     let draft = post_draft(client, &url, &serde_json::json!({}), "createReply").await?;
     let mut payload = build_message_json(msg, false);
     let attachments = take_attachments(&mut payload);
-    let patch_url = format!("{BASE}/me/messages/{}", draft.id);
+    let patch_url = format!("{root}/messages/{}", draft.id, root = client.root());
     if let Err(e) = patch_json(client, &patch_url, &payload, "updateReply").await {
         if let Err(cleanup) = delete_message(client, &draft.id).await {
             log::warn!("cleanup of unsent graph reply draft failed: {cleanup:#}");
@@ -542,7 +551,7 @@ pub async fn list_folder_messages(
 ) -> Result<Vec<MessageHeader>> {
     let folder = folder_id.unwrap_or("inbox");
     let url = format!(
-        "{BASE}/me/mailFolders/{folder}/messages?$top={top}&$skip={skip}&$orderby=receivedDateTime desc&$select={MESSAGE_SELECT}&$expand={MESSAGE_EXPAND}"
+        "{root}/mailFolders/{folder}/messages?$top={top}&$skip={skip}&$orderby=receivedDateTime desc&$select={MESSAGE_SELECT}&$expand={MESSAGE_EXPAND}", root = client.root()
     );
     let resp = client.get(&url).send().await?;
     if !resp.status().is_success() {
@@ -559,7 +568,7 @@ pub async fn list_folder_messages_page(
 ) -> Result<MessagePage> {
     let folder = folder_id.unwrap_or("inbox");
     let url = format!(
-        "{BASE}/me/mailFolders/{folder}/messages?$top={top}&$orderby=receivedDateTime desc&$select={MESSAGE_SELECT}&$expand={MESSAGE_EXPAND}"
+        "{root}/mailFolders/{folder}/messages?$top={top}&$orderby=receivedDateTime desc&$select={MESSAGE_SELECT}&$expand={MESSAGE_EXPAND}", root = client.root()
     );
     let resp = client.get(&url).send().await?;
     if !resp.status().is_success() {
@@ -593,7 +602,7 @@ pub async fn sync_folder_messages(
     let url = cursor_or_page.map(str::to_string).unwrap_or_else(|| {
         let folder = folder_id.unwrap_or("inbox");
         format!(
-            "{BASE}/me/mailFolders/{folder}/messages/delta?$select={MESSAGE_SELECT}&$orderby=receivedDateTime%20desc"
+            "{root}/mailFolders/{folder}/messages/delta?$select={MESSAGE_SELECT}&$orderby=receivedDateTime%20desc", root = client.root()
         )
     });
     let resp = client
@@ -635,7 +644,7 @@ pub async fn get_message(client: &Client<'_>, id: &str) -> Result<Message> {
     // tell a slow round trip from a slow HTML conversion, and comparing the
     // two backends is only meaningful with identical stage names.
     let started = std::time::Instant::now();
-    let url = format!("{BASE}/me/messages/{id}");
+    let url = format!("{root}/messages/{id}", root = client.root());
     let expand = format!("{MESSAGE_EXPAND},microsoft.graph.eventMessage/event");
     let resp = client
         .get(&url)
@@ -769,7 +778,7 @@ pub async fn get_message(client: &Client<'_>, id: &str) -> Result<Message> {
 }
 
 pub async fn delete_message(client: &Client<'_>, id: &str) -> Result<()> {
-    let url = format!("{BASE}/me/messages/{id}");
+    let url = format!("{root}/messages/{id}", root = client.root());
     let resp = client.delete(&url).send().await?;
     if !resp.status().is_success() {
         return Err(crate::providers::http_error(resp, "graph delete failed").await);
@@ -786,7 +795,7 @@ pub async fn move_message(
     id: &str,
     target_folder_id: &str,
 ) -> Result<Option<String>> {
-    let url = format!("{BASE}/me/messages/{id}/move");
+    let url = format!("{root}/messages/{id}/move", root = client.root());
     let resp = client
         .post(&url)
         .json(&serde_json::json!({ "destinationId": target_folder_id }))
@@ -814,7 +823,7 @@ pub async fn note_last_action(client: &Client<'_>, id: &str, action: LastAction)
         LastAction::RepliedAll => 103,
         LastAction::Forwarded => 104,
     };
-    let url = format!("{BASE}/me/messages/{id}");
+    let url = format!("{root}/messages/{id}", root = client.root());
     let payload = serde_json::json!({
         "singleValueExtendedProperties": [
             { "id": "Integer 0x1081", "value": verb.to_string() },
@@ -828,7 +837,7 @@ pub async fn note_last_action(client: &Client<'_>, id: &str, action: LastAction)
 }
 
 pub async fn set_flag(client: &Client<'_>, id: &str, flagged: bool) -> Result<()> {
-    let url = format!("{BASE}/me/messages/{id}");
+    let url = format!("{root}/messages/{id}", root = client.root());
     let payload = serde_json::json!({
         "flag": { "flagStatus": if flagged { "flagged" } else { "notFlagged" } }
     });
@@ -836,7 +845,7 @@ pub async fn set_flag(client: &Client<'_>, id: &str, flagged: bool) -> Result<()
 }
 
 pub async fn mark_read(client: &Client<'_>, id: &str, read: bool) -> Result<()> {
-    let url = format!("{BASE}/me/messages/{id}");
+    let url = format!("{root}/messages/{id}", root = client.root());
     let payload = serde_json::json!({ "isRead": read });
     patch_json(client, &url, &payload, "mark_read").await
 }
@@ -893,14 +902,18 @@ fn search_expression(query: &SearchQuery) -> String {
         }
     }
     if query.has_attachment == Some(true) {
-        clauses.push("hasAttachment:true".into());
+        clauses.push("hasAttachments:true".into());
     }
-    if let Some(is_read) = query.is_read {
-        clauses.push(format!("isRead:{is_read}"));
-    }
+    // isRead and flagStatus are OData properties, not KQL keywords.
     for term in &query.terms {
         if let Some(operand) = operand(term) {
-            clauses.push(operand);
+            if term.contains('@') && !term.contains(char::is_whitespace) {
+                // A contact suggestion should also find sent mail. Graph's
+                // default fields omit recipients.
+                clauses.push(format!("({operand} OR participants:{operand})"));
+            } else {
+                clauses.push(operand);
+            }
         }
     }
     if clauses.is_empty() {
@@ -909,6 +922,29 @@ fn search_expression(query: &SearchQuery) -> String {
     // KQL joins with an implicit AND, but spelling it out keeps a
     // parenthesized value from being read as alternatives.
     format!("\"{}\"", clauses.join(" AND "))
+}
+
+/// Without a textual expression Graph accepts a normal OData filter.
+/// Put receivedDateTime first to allow ordering on the same property.
+fn search_filter(query: &SearchQuery) -> String {
+    let mut clauses = Vec::new();
+    if let Some(after) = query.after {
+        clauses.push(format!("receivedDateTime ge {after}T00:00:00Z"));
+    }
+    if let Some(before) = query.before {
+        clauses.push(format!("receivedDateTime lt {before}T00:00:00Z"));
+    }
+    if let Some(read) = query.is_read {
+        clauses.push(format!("isRead eq {read}"));
+    }
+    if let Some(flagged) = query.is_flagged {
+        let op = if flagged { "eq" } else { "ne" };
+        clauses.push(format!("flag/flagStatus {op} 'flagged'"));
+    }
+    if let Some(attached) = query.has_attachment {
+        clauses.push(format!("hasAttachments eq {attached}"));
+    }
+    clauses.join(" and ")
 }
 
 pub async fn search(
@@ -921,31 +957,53 @@ pub async fn search(
     // collection; `inbox` is a well-known name it resolves itself.
     let url = match folder_id {
         Some(folder) => format!(
-            "{BASE}/me/mailFolders/{}/messages",
-            folder.unwrap_or("inbox")
+            "{root}/mailFolders/{}/messages",
+            folder.unwrap_or("inbox"),
+            root = client.root()
         ),
-        None => format!("{BASE}/me/messages"),
+        None => format!("{root}/messages", root = client.root()),
     };
-    let search_value = search_expression(query);
-    if search_value.is_empty() {
-        return Ok(Vec::new());
+    let mut request = client.get(&url).query(&[
+        ("$top", limit.to_string().as_str()),
+        ("$select", MESSAGE_SELECT),
+        ("$expand", MESSAGE_EXPAND),
+    ]);
+    if query.has_text() {
+        let expression = search_expression(query);
+        if expression.is_empty() {
+            return Ok(Vec::new());
+        }
+        request = request.query(&[("$search", expression)]);
+    } else {
+        let filter = search_filter(query);
+        if filter.is_empty() {
+            return Ok(Vec::new());
+        }
+        request = request.query(&[("$filter", filter)]);
+        if query.after.is_some() || query.before.is_some() {
+            request = request.query(&[("$orderby", "receivedDateTime desc")]);
+        }
     }
-    let limit_str = limit.to_string();
-    let resp = client
-        .get(&url)
-        .query(&[
-            ("$search", search_value.as_str()),
-            ("$top", limit_str.as_str()),
-            ("$select", MESSAGE_SELECT),
-            ("$expand", MESSAGE_EXPAND),
-        ])
-        .send()
-        .await?;
+    let resp = request.send().await?;
     if !resp.status().is_success() {
         return Err(crate::providers::http_error(resp, "graph search failed").await);
     }
     let list: GraphList<GraphMessage> = resp.json().await?;
-    Ok(list.value.into_iter().map(Into::into).collect())
+    let mut rows: Vec<MessageHeader> = list.value.into_iter().map(Into::into).collect();
+    let mut next = list.next_link;
+    // A mixed query can lose an entire page to the predicates that KQL
+    // cannot express. Follow a bounded number of continuations, retaining
+    // rejected headers too so the runtime can invalidate stale cache hits.
+    for _ in 1..5 {
+        let Some(url) = next else { break };
+        if rows.iter().filter(|row| query.matches(row)).count() >= limit {
+            break;
+        }
+        let (page, continuation) = fetch_messages_page(client, &url).await?;
+        rows.extend(page);
+        next = continuation;
+    }
+    Ok(rows)
 }
 
 pub async fn list_from_sender(
@@ -955,7 +1013,7 @@ pub async fn list_from_sender(
 ) -> Result<(Vec<MessageHeader>, Option<String>)> {
     let search_value = format!("\"from:{}\"", email.replace('"', " "));
     let top_str = top.to_string();
-    let url = format!("{BASE}/me/messages");
+    let url = format!("{}/messages", client.root());
     let main_fut = client
         .get(&url)
         .query(&[
@@ -966,12 +1024,12 @@ pub async fn list_from_sender(
         ])
         .send();
 
-    // $search on /me/messages follows the user's Outlook search scope, which
+    // $search on <mailbox>/messages follows the user's Outlook search scope, which
     // excludes the Deleted Items folder by default. Query it explicitly so the
     // sender history also surfaces deleted messages. We use $search (not
     // $filter) because Graph rejects from/emailAddress/address as
     // "InefficientFilter".
-    let deleted_url = format!("{BASE}/me/mailFolders/deleteditems/messages");
+    let deleted_url = format!("{}/mailFolders/deleteditems/messages", client.root());
     let deleted_fut = client
         .get(&deleted_url)
         .query(&[
@@ -1046,7 +1104,7 @@ pub async fn fetch_messages_page(
 pub async fn list_thread(client: &Client<'_>, conversation_id: &str) -> Result<Vec<MessageHeader>> {
     let escaped = conversation_id.replace('\'', "''");
     let filter = format!("conversationId eq '{escaped}'");
-    let url = format!("{BASE}/me/messages");
+    let url = format!("{}/messages", client.root());
     let resp = client
         .get(&url)
         .query(&[
@@ -1151,8 +1209,8 @@ mod tests {
         assert_eq!(rendered.matches('"').count(), 2, "{rendered}");
         assert!(rendered.contains("from:alice"), "{rendered}");
         assert!(rendered.contains("subject:contrat"), "{rendered}");
-        assert!(rendered.contains("hasAttachment:true"), "{rendered}");
-        assert!(rendered.contains("isRead:false"), "{rendered}");
+        assert!(rendered.contains("hasAttachments:true"), "{rendered}");
+        assert!(!rendered.contains("isRead:"), "{rendered}");
         assert!(rendered.contains("facture"), "{rendered}");
         assert!(rendered.contains(" AND "), "{rendered}");
     }
@@ -1183,10 +1241,24 @@ mod tests {
         assert_eq!(rendered.matches('"').count(), 2, "{rendered}");
     }
 
-    /// A query with nothing textual would produce an empty `$search`, which
-    /// Graph rejects; the caller checks for it.
     #[test]
-    fn flag_only_query_renders_nothing_textual() {
-        assert!(search_expression(&SearchQuery::parse("avant:2026-03-15")).is_empty());
+    fn filter_only_search_uses_odata() {
+        let query = SearchQuery::parse(
+            "avant:2026-03-15 after:2026-03-01 is:unread is:flagged has:attachment",
+        );
+        assert!(!query.has_text());
+        assert_eq!(super::search_filter(&query), "receivedDateTime ge 2026-03-01T00:00:00Z and receivedDateTime lt 2026-03-15T00:00:00Z and isRead eq false and flag/flagStatus eq 'flagged' and hasAttachments eq true");
+        assert_eq!(
+            super::search_filter(&SearchQuery::parse("is:unflagged")),
+            "flag/flagStatus ne 'flagged'"
+        );
+    }
+
+    #[test]
+    fn address_search_covers_recipients_as_well_as_default_fields() {
+        assert_eq!(
+            search_expression(&SearchQuery::parse("a@example.test")),
+            "\"(a@example.test OR participants:a@example.test)\""
+        );
     }
 }

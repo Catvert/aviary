@@ -549,6 +549,9 @@ pub struct AviaryApp {
     /// Token files that exist on disk but could not be resumed. They remain
     /// visible in Settings so the user can remove or reconnect them.
     pub unavailable_accounts: HashMap<AccountId, (Provider, String)>,
+    /// Shared mailboxes being added, by owner. At most one per owner: the
+    /// consent step is a sign-in, and two at once would race for it.
+    pub shared_mailbox_requests: HashMap<AccountId, super::state::SharedMailboxRequest>,
     pub current_account_id: Option<AccountId>,
     pub view: MainView,
     pub mailbox: MailboxState,
@@ -949,7 +952,7 @@ impl AviaryApp {
                         // still represents the just-submitted query.
                         this.mailbox.search.menu_open = true;
                     }
-                    if q.is_empty() && this.mailbox.search.results.is_some() {
+                    if q.trim().is_empty() && this.mailbox.search.results.is_some() {
                         this.clear_mail_search();
                     }
                     // The suggestions are rendered by the parent view rather
@@ -1047,6 +1050,7 @@ impl AviaryApp {
             auth: AuthState::Idle,
             accounts: Vec::new(),
             unavailable_accounts: HashMap::new(),
+            shared_mailbox_requests: HashMap::new(),
             current_account_id: None,
             view: restored_session.main_view,
             mailbox,
@@ -1537,21 +1541,39 @@ impl AviaryApp {
             .retain(|previous| !previous.eq_ignore_ascii_case(&query));
         self.mailbox.search.history.insert(0, query.clone());
         self.mailbox.search.history.truncate(SEARCH_HISTORY_CAP);
-        self.mailbox.search.begin(query.clone());
+        self.clear_message_selection();
+        self.mailbox.search.begin(query);
+        self.reset_search_scroll();
         self.invalidate_message_list();
-        let scope = self.mail_search_scope();
         for aid in self.active_account_ids() {
-            let limit = self.fetch_limit(&aid);
-            self.mailbox.search.pending.insert(aid.clone());
-            self.send(Cmd::Search {
-                request_id: self.mailbox.search.request_id,
-                account_id: aid,
-                query: query.clone(),
-                scope: scope.clone(),
-                limit,
-            });
+            self.search_account(aid);
         }
         cx.notify();
+    }
+
+    fn reset_search_scroll(&mut self) {
+        self.scrolls.messages.motion.cancel();
+        let handle = self.scrolls.messages.handle.base_handle();
+        handle.set_offset(gpui_kit::point(handle.offset().x, px(0.)));
+    }
+
+    pub(crate) fn search_account(&mut self, account_id: AccountId) {
+        // Search has no folder pagination. A small inbox page setting must
+        // not cut a global search down to a handful of candidates.
+        let limit = self.fetch_limit(&account_id).clamp(50, 200);
+        let search = &mut self.mailbox.search;
+        if !search.pending.insert(account_id.clone()) {
+            return;
+        }
+        search.unavailable.remove(&account_id);
+        self.send(Cmd::Search {
+            request_id: self.mailbox.search.request_id,
+            account_id,
+            query: self.mailbox.search.query.clone(),
+            parsed: self.mailbox.search.parsed.clone(),
+            scope: self.mail_search_scope(),
+            limit,
+        });
     }
 
     /// Scope the next search is dispatched with.
@@ -1583,8 +1605,8 @@ impl AviaryApp {
         self.mailbox.search.scope = scope;
         // Re-run the active search rather than leaving results that no longer
         // match the scope now displayed next to it.
-        let query = self.mailbox.search.query.clone();
-        if !query.is_empty() {
+        if self.mailbox.search.results.is_some() {
+            let query = self.search_input.read(cx).value().to_string();
             self.submit_search(query, window, cx);
         }
         cx.notify();
@@ -1593,24 +1615,15 @@ impl AviaryApp {
     pub(crate) fn set_mail_search_sort(
         &mut self,
         sort: crate::ui::settings::MailSearchSort,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use crate::ui::settings::MailSearchSort;
         if self.mailbox.search.sort == sort {
             return;
         }
         self.mailbox.search.sort = sort;
-        let query = self.mailbox.search.query.clone();
-        match sort {
-            // Sorting by date is destructive: relevance is the order results
-            // arrived in, and nothing records it. Going back to it means
-            // asking the sources again.
-            MailSearchSort::Relevance if !query.is_empty() => {
-                self.submit_search(query, window, cx);
-            }
-            MailSearchSort::Relevance => {}
-            MailSearchSort::Date => self.sort_search_results(),
+        self.sort_search_results();
+        if self.mailbox.search.results.is_some() {
+            self.reset_search_scroll();
         }
         self.invalidate_message_list();
         cx.notify();
@@ -1634,12 +1647,13 @@ impl AviaryApp {
         if self.mailbox.search.results.is_none() {
             return false;
         }
-        let query = self.mailbox.search.query.clone();
+        let query = self.search_input.read(cx).value().to_string();
         self.submit_search(query, window, cx);
         true
     }
 
     pub(super) fn clear_mail_search(&mut self) {
+        self.reset_search_scroll();
         self.search_input_reset_pending = true;
         let needs_mailbox_load = self.mailbox.clear_search();
         self.invalidate_message_list();
@@ -1840,6 +1854,17 @@ impl AviaryApp {
         reference: &MessageRef,
         f: impl Fn(&mut MessageHeader),
     ) {
+        if self.mailbox.search.pending.contains(&reference.account_id)
+            && self
+                .mailbox
+                .search
+                .results
+                .iter()
+                .flatten()
+                .any(|row| row.account_id == reference.account_id && row.id == reference.id)
+        {
+            self.mailbox.search.protect_hit(reference);
+        }
         self.update_first_header_matching(
             |header| header.account_id == reference.account_id && header.id == reference.id,
             f,
@@ -2043,10 +2068,12 @@ impl AviaryApp {
                 self.mailbox.sent_messages.remove(id);
             }
         }
-        self.optimistic_removal_origins.remove(&MessageRef {
+        let removed = MessageRef {
             account_id: account_id.clone(),
             id: id.to_string(),
-        });
+        };
+        self.mailbox.search.protect_hit(&removed);
+        self.optimistic_removal_origins.remove(&removed);
         self.mailbox.messages.retain(|m| !same(m));
         self.mailbox
             .selected_messages

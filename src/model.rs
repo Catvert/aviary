@@ -33,6 +33,12 @@ pub struct Account {
     pub display_name: String,
     pub tenant: String,
     pub provider: Provider,
+    /// Set on a Microsoft 365 shared mailbox: the signed-in account whose
+    /// delegated rights open it. Such an account has no credentials of its
+    /// own — it borrows its owner's tokens — so signing it out only forgets
+    /// the mailbox, and signing the owner out takes it along.
+    #[serde(default)]
+    pub shared_via: Option<AccountId>,
 }
 
 /// User's latest action on a received message, Outlook-style (for example,

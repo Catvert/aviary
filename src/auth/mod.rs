@@ -13,6 +13,13 @@ pub use google::{DEFAULT_GOOGLE_CLIENT_ID, DEFAULT_GOOGLE_CLIENT_SECRET};
 pub use imap::{ImapConfig, NetSecurity};
 pub use microsoft::{DEFAULT_CLIENT_ID, DEFAULT_TENANT};
 
+/// Loads the token file of one account, if any.
+pub fn load_tokens(id: &AccountId) -> Option<Tokens> {
+    let path = account_token_path(id).ok()?;
+    let s = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&s).ok()
+}
+
 /// Tokens persisted on disk per account. Provider-specific strings are empty
 /// when they do not apply; `imap_config` is only populated for IMAP.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,6 +41,52 @@ pub struct Tokens {
     /// IMAP-only: server settings for the account. Password lives in the
     /// keyring, not here. None for OAuth providers.
     pub imap_config: Option<ImapConfig>,
+    /// Microsoft-only: the scope these tokens were granted, sent back on
+    /// every refresh. Empty means the base scope, which is what tokens issued
+    /// before shared mailboxes existed carry: refreshing *them* with a broader
+    /// scope would fail for want of consent and sign the account out.
+    #[serde(default)]
+    pub scope: String,
+    /// Microsoft-only: the shared mailboxes this user opens through their
+    /// delegated rights. Kept with the owner's credentials because that is
+    /// what they are opened with — each becomes an account of its own at
+    /// restore time, borrowing these tokens rather than copying them
+    /// (Microsoft rotates the refresh token, so two copies would invalidate
+    /// each other).
+    #[serde(default)]
+    pub shared_mailboxes: Vec<SharedMailbox>,
+}
+
+/// A Microsoft 365 shared mailbox opened through its owner's credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedMailbox {
+    pub address: String,
+    /// Best-effort display name, looked up when the mailbox was added; the
+    /// address when nothing better was found.
+    #[serde(default)]
+    pub display_name: String,
+}
+
+impl SharedMailbox {
+    /// Account id of the mailbox opened by `owner`. It names the owner too:
+    /// two signed-in users may open the same shared mailbox, and they are two
+    /// accounts with two caches and two outboxes.
+    pub fn account_id(&self, owner: &AccountId) -> AccountId {
+        AccountId(format!("{}#{}", owner.0, self.address.to_lowercase()))
+    }
+}
+
+impl Tokens {
+    /// Carries what a refresh does not return — the shared mailboxes — from
+    /// the token set it replaces. Every refresh path must go through it, or
+    /// the next save would forget the user's shared mailboxes.
+    pub fn carry_over_from(&mut self, previous: &Tokens) {
+        // A refresh need not rotate the refresh token.
+        if self.refresh_token.is_none() {
+            self.refresh_token.clone_from(&previous.refresh_token);
+        }
+        self.shared_mailboxes.clone_from(&previous.shared_mailboxes);
+    }
 }
 
 fn config_dir() -> Result<PathBuf> {
@@ -221,6 +274,43 @@ fn temporary_suffix() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_files_from_before_shared_mailboxes_still_load_and_refresh_with_the_base_scope() {
+        let legacy = r#"{
+            "provider": "Microsoft",
+            "access_token": "a",
+            "refresh_token": "r",
+            "expires_at": "2026-01-01T00:00:00Z",
+            "client_id": "c",
+            "client_secret": "",
+            "tenant": "common",
+            "imap_config": null
+        }"#;
+        let tokens: Tokens = serde_json::from_str(legacy).expect("legacy token file");
+        assert!(tokens.shared_mailboxes.is_empty());
+        assert_eq!(microsoft::effective_scope(&tokens.scope), microsoft::SCOPE);
+        assert!(!microsoft::has_shared_scope(&tokens.scope));
+        assert!(microsoft::has_shared_scope(microsoft::SHARED_SCOPE));
+        assert!(!microsoft::has_shared_scope(microsoft::SCOPE));
+    }
+
+    #[test]
+    fn a_refresh_keeps_the_shared_mailboxes_it_does_not_return() {
+        let legacy = r#"{"provider":"Microsoft","access_token":"a","refresh_token":"r",
+            "expires_at":"2026-01-01T00:00:00Z","client_id":"c","client_secret":"",
+            "tenant":"common","imap_config":null}"#;
+        let mut previous: Tokens = serde_json::from_str(legacy).unwrap();
+        previous.shared_mailboxes.push(SharedMailbox {
+            address: "equipe@example.com".into(),
+            display_name: "Équipe".into(),
+        });
+        let mut refreshed: Tokens = serde_json::from_str(legacy).unwrap();
+        refreshed.refresh_token = None;
+        refreshed.carry_over_from(&previous);
+        assert_eq!(refreshed.refresh_token, previous.refresh_token);
+        assert_eq!(refreshed.shared_mailboxes, previous.shared_mailboxes);
+    }
 
     fn scratch_dir(name: &str) -> PathBuf {
         let dir =

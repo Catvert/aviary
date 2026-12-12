@@ -1,4 +1,4 @@
-use super::{Client, GraphList, BASE};
+use super::{Client, GraphList};
 use crate::model::{Attachment, InlineImage};
 use crate::providers::html::{cid_matches, cid_references_name, normalize_cid};
 use anyhow::{bail, Result};
@@ -66,7 +66,10 @@ pub(super) async fn fetch_attachments(
     let started = Instant::now();
     // Derived `fileAttachment` fields are resolved only for likely inline
     // images. Regular files therefore stay metadata-only and lazy.
-    let url = format!("{BASE}/me/messages/{message_id}/attachments");
+    let url = format!(
+        "{root}/messages/{message_id}/attachments",
+        root = client.root()
+    );
     let resp = client
         .get(&url)
         .query(&[("$select", ATTACHMENT_METADATA_SELECT)])
@@ -247,7 +250,10 @@ async fn fetch_attachment_value(
     message_id: &str,
     attachment_id: &str,
 ) -> Result<Vec<u8>> {
-    let url = format!("{BASE}/me/messages/{message_id}/attachments/{attachment_id}/$value");
+    let url = format!(
+        "{root}/messages/{message_id}/attachments/{attachment_id}/$value",
+        root = client.root()
+    );
     let resp = client.get(&url).send().await?;
     if !resp.status().is_success() {
         let status = resp.status();
@@ -269,7 +275,10 @@ async fn fetch_attachment_record(
     message_id: &str,
     attachment_id: &str,
 ) -> Result<GraphAttachment> {
-    let url = format!("{BASE}/me/messages/{message_id}/attachments/{attachment_id}");
+    let url = format!(
+        "{root}/messages/{message_id}/attachments/{attachment_id}",
+        root = client.root()
+    );
     let resp = client.get(&url).send().await?;
     if !resp.status().is_success() {
         let status = resp.status();

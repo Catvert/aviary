@@ -520,6 +520,18 @@ impl Session<'_> {
         }
     }
 
+    /// Checks that a Microsoft 365 shared mailbox can be opened with this
+    /// session's credentials and returns its display name. The session must
+    /// be aimed at that mailbox. Only Graph has shared mailboxes.
+    pub async fn open_shared_mailbox(&self, address: &str) -> Result<String> {
+        match self {
+            Session::Graph { client, .. } => graph::open_shared_mailbox(client, address).await,
+            Session::Gmail { .. } | Session::Imap(_) => {
+                anyhow::bail!(tr!("shared-mailbox-error-provider"))
+            }
+        }
+    }
+
     pub async fn get_me(&self) -> Result<Account> {
         match self {
             Session::Graph { client, tenant } => graph::get_me(client, tenant).await,

@@ -44,6 +44,17 @@ pub enum SearchScope {
     Folder(Option<String>),
 }
 
+/// Only a provider reply can supersede a cached header. An unavailable
+/// provider leaves the local results intact and marks the search partial.
+#[derive(Debug, Clone)]
+pub enum SearchPhase {
+    Local,
+    Provider {
+        rejected_ids: std::collections::HashSet<String>,
+    },
+    Unavailable,
+}
+
 impl SearchScope {
     /// Folder this scope restricts to, if any.
     pub(crate) fn folder(&self) -> Option<Option<&str>> {
@@ -242,6 +253,13 @@ pub enum Cmd {
         password: String,
     },
     Logout(AccountId),
+    /// Opens a Microsoft 365 shared mailbox through `owner`'s delegated
+    /// rights, as an account of its own. May first ask for the shared-mailbox
+    /// consent (`SharedMailboxProgress::Consent`).
+    AddSharedMailbox {
+        owner: AccountId,
+        address: String,
+    },
     SetMailCacheLimit {
         limit_mb: u64,
     },
@@ -318,6 +336,7 @@ pub enum Cmd {
         request_id: u64,
         account_id: AccountId,
         query: String,
+        parsed: std::sync::Arc<crate::search_query::SearchQuery>,
         scope: SearchScope,
         limit: usize,
     },
@@ -611,13 +630,18 @@ pub enum Evt {
     DeviceCode {
         user_code: String,
         verification_uri: String,
-        message: String,
     },
     GoogleAuthOpening {
         auth_url: String,
     },
     Authenticated,
     AccountReady(Account),
+    /// Progress of a `Cmd::AddSharedMailbox`. The mailbox itself arrives as
+    /// an ordinary `AccountReady`.
+    SharedMailbox {
+        owner: AccountId,
+        progress: SharedMailboxProgress,
+    },
     /// A token file exists for this account, but it could not be restored
     /// (most often because its refresh token was revoked). Keeping this
     /// separate from `Error` lets Settings expose and remove the stale
@@ -836,10 +860,7 @@ pub enum Evt {
         account_id: AccountId,
         query: String,
         messages: Vec<MessageHeader>,
-        /// Last word of this account for this submission: the provider
-        /// answered, or failed. The local phase is never final. Lets the UI
-        /// tell "still searching" from "found nothing".
-        finished: bool,
+        phase: SearchPhase,
     },
     CalendarEvents {
         account_id: AccountId,
@@ -1105,6 +1126,23 @@ pub enum Evt {
     Error(String),
 }
 
+/// Where a `Cmd::AddSharedMailbox` stands.
+#[derive(Debug, Clone)]
+pub enum SharedMailboxProgress {
+    /// The owner has not granted the shared-mailbox rights yet: the same
+    /// device-code sign-in as a login, asking for the extended scope.
+    Consent {
+        user_code: String,
+        verification_uri: String,
+    },
+    Added {
+        address: String,
+    },
+    Failed {
+        error: String,
+    },
+}
+
 impl Evt {
     /// Whether the message rows are rebuilt, leaving their memoized hover
     /// state stale. Matching exhaustively is deliberate: a new event has to
@@ -1141,6 +1179,7 @@ impl Evt {
             | Self::GoogleAuthOpening { .. }
             | Self::Authenticated { .. }
             | Self::AccountReady { .. }
+            | Self::SharedMailbox { .. }
             | Self::AccountRestoreFailed { .. }
             | Self::AttachmentFetched { .. }
             | Self::AttachmentFetchError { .. }
@@ -1239,6 +1278,7 @@ impl Evt {
             | Self::GoogleAuthOpening { .. }
             | Self::Authenticated { .. }
             | Self::AccountReady { .. }
+            | Self::SharedMailbox { .. }
             | Self::AccountRestoreFailed { .. }
             | Self::QuickActionMessageLoaded { .. }
             | Self::QuickActionMessageError { .. }
@@ -1317,6 +1357,7 @@ impl Evt {
             | Self::GoogleAuthOpening { .. }
             | Self::Authenticated { .. }
             | Self::AccountReady { .. }
+            | Self::SharedMailbox { .. }
             | Self::AccountRestoreFailed { .. }
             | Self::QuickActionMessageLoaded { .. }
             | Self::QuickActionMessageError { .. }
@@ -1473,6 +1514,7 @@ impl Evt {
             | Self::DraftSaveError { account_id, .. }
             | Self::LoggedOut { account_id } => Some(account_id),
             Self::DeviceCode { .. }
+            | Self::SharedMailbox { .. }
             | Self::LanguageToolStatus(_)
             | Self::LanguageToolChecked { .. }
             | Self::LanguageToolCheckFailed { .. }

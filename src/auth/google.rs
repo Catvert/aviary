@@ -326,6 +326,8 @@ async fn exchange_code(
         client_secret: client_secret.to_string(),
         tenant: String::new(),
         imap_config: None,
+        scope: String::new(),
+        shared_mailboxes: Vec::new(),
     })
 }
 
@@ -368,6 +370,8 @@ pub async fn refresh(
         client_secret: client_secret.to_string(),
         tenant: String::new(),
         imap_config: None,
+        scope: String::new(),
+        shared_mailboxes: Vec::new(),
     })
 }
 

@@ -25,5 +25,6 @@ pub async fn get_me(client: &reqwest::Client, access_token: &str) -> Result<Acco
         display_name: info.name,
         tenant: "google".to_string(),
         provider: Provider::Google,
+        shared_via: None,
     })
 }

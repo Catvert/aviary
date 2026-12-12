@@ -2,9 +2,10 @@
 
 use super::super::app::AviaryApp;
 use super::super::compose::ComposeInit;
-use super::super::state::{SenderHistoryState, ThreadBodyState, ViewerTab};
+use super::super::state::{MailSearchState, SenderHistoryState, ThreadBodyState, ViewerTab};
 use super::super::util;
 use crate::model::{AccountId, Message, MessageHeader, MessageRef};
+use crate::runtime::SearchPhase;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::{Context, Window};
 use std::collections::HashMap;
@@ -610,43 +611,17 @@ impl AviaryApp {
         account_id: AccountId,
         query: String,
         messages: Vec<MessageHeader>,
-        finished: bool,
+        phase: SearchPhase,
     ) {
-        if !self.event_relevant(&account_id)
-            || !self.mailbox.search.accepts_results(request_id, &query)
-        {
-            return;
+        if self.event_relevant(&account_id) {
+            self.mailbox
+                .search
+                .apply_reply(request_id, account_id, &query, messages, phase);
         }
-        if finished {
-            self.mailbox.search.pending.remove(&account_id);
-        }
-        let Some(results) = self.mailbox.search.results.as_mut() else {
-            return;
-        };
-        merge_search_results(results, messages, finished);
-        self.sort_search_results();
     }
 
-    /// Applies the chosen ordering to the accumulated results.
-    ///
-    /// Relevance is *arrival order*, not a global ranking: results come from
-    /// several sources — the local index first, ranked by `bm25`, then one
-    /// response per account — and their scores are not comparable across
-    /// backends. Each source contributes its own best-first order, and later
-    /// arrivals append. A provider hit that is objectively better than a
-    /// cached one therefore still lands below it; ranking them together would
-    /// require a score no backend exposes.
     pub(crate) fn sort_search_results(&mut self) {
-        use crate::ui::settings::MailSearchSort;
-        let Some(results) = self.mailbox.search.results.as_mut() else {
-            return;
-        };
-        match self.mailbox.search.sort {
-            MailSearchSort::Relevance => {}
-            MailSearchSort::Date => {
-                results.sort_by_key(|message| std::cmp::Reverse(message.received))
-            }
-        }
+        self.mailbox.search.sort_hits();
     }
 
     /// The provider recorded that we replied to or forwarded this message. The
@@ -678,32 +653,97 @@ impl AviaryApp {
     }
 }
 
-/// Folds one reply into the accumulated results.
-///
-/// The local index answers first and the provider second, often with the same
-/// messages. The provider's copy is the current one — the cached header may
-/// carry a read or flag state that changed since — so it replaces the cached
-/// row in place, keeping the position relevance gave it; new hits append.
+impl MailSearchState {
+    fn apply_reply(
+        &mut self,
+        request_id: u64,
+        account: AccountId,
+        query: &str,
+        mut messages: Vec<MessageHeader>,
+        phase: SearchPhase,
+    ) {
+        if !self.accepts_results(request_id, query) || !self.pending.contains(&account) {
+            return;
+        }
+        let Some(results) = &mut self.results else {
+            return;
+        };
+        let protected = |id: &str| {
+            !self.changed.is_empty()
+                && self.changed.contains(&MessageRef {
+                    account_id: account.clone(),
+                    id: id.to_owned(),
+                })
+        };
+        messages.retain(|row| row.account_id == account && !protected(&row.id));
+        if !matches!(phase, SearchPhase::Local) {
+            self.pending.remove(&account);
+        }
+        match phase {
+            SearchPhase::Unavailable => {
+                self.unavailable.insert(account);
+                return;
+            }
+            SearchPhase::Provider { rejected_ids } => {
+                results.retain(|row| {
+                    row.account_id != account
+                        || !rejected_ids.contains(&row.id)
+                        || protected(&row.id)
+                });
+                merge_search_results(results, messages, true);
+            }
+            SearchPhase::Local => merge_search_results(results, messages, false),
+        }
+        self.sort_hits();
+    }
+
+    /// Rank the combined set, independent of which account answered first.
+    /// Calculate each score once, with stable ties even for identical timestamps.
+    fn sort_hits(&mut self) {
+        use std::cmp::Reverse;
+        let Some(results) = self.results.as_mut() else {
+            return;
+        };
+        results.sort_by(|a, b| {
+            b.received
+                .cmp(&a.received)
+                .then_with(|| a.account_id.0.cmp(&b.account_id.0))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        if self.sort == crate::ui::settings::MailSearchSort::Relevance && self.parsed.has_text() {
+            results.sort_by_cached_key(|message| Reverse(self.parsed.relevance(message)));
+        }
+    }
+}
+
 fn merge_search_results(
     results: &mut Vec<MessageHeader>,
     incoming: Vec<MessageHeader>,
     from_provider: bool,
 ) {
+    let mut positions: HashMap<_, _> = results
+        .iter()
+        .enumerate()
+        .map(|(index, row)| ((row.account_id.clone(), row.id.clone()), index))
+        .collect();
     for message in incoming {
-        match results
-            .iter_mut()
-            .find(|known| known.account_id == message.account_id && known.id == message.id)
-        {
-            Some(known) if from_provider => *known = message,
-            Some(_) => {}
-            None => results.push(message),
+        let key = (message.account_id.clone(), message.id.clone());
+        match positions.entry(key) {
+            std::collections::hash_map::Entry::Occupied(entry) if from_provider => {
+                results[*entry.get()] = message;
+            }
+            std::collections::hash_map::Entry::Occupied(_) => {}
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(results.len());
+                results.push(message);
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::merge_search_results;
+    use super::{merge_search_results, MailSearchState, MessageRef, SearchPhase};
     use crate::model::{AccountId, MessageHeader};
     use chrono::Utc;
 
@@ -724,6 +764,95 @@ mod tests {
             conversation_id: None,
             internet_message_id: None,
         }
+    }
+
+    #[test]
+    fn ranking_is_independent_of_arrival_and_sort_switches_are_reversible() {
+        use crate::ui::settings::MailSearchSort::{Date, Relevance};
+        let mut subject = header("b", "1", false);
+        subject.subject = "Réunion".into();
+        let mut preview = header("a", "1", false);
+        preview.received = subject.received + chrono::Duration::days(1);
+        preview.preview = "Reunion".into();
+        let mut body = header("c", "1", false);
+        body.received = preview.received;
+        let mut search = MailSearchState::default();
+        search.begin("reunion".into());
+        search.results = Some(vec![body, preview, subject]);
+        search.sort_hits();
+        let ranked = search.results.clone().unwrap();
+        assert_eq!(
+            ranked
+                .iter()
+                .map(|m| m.account_id.0.as_str())
+                .collect::<Vec<_>>(),
+            ["b", "a", "c"]
+        );
+        search.results.as_mut().unwrap().reverse();
+        search.sort = Date;
+        search.sort_hits();
+        let rows = search.results.as_ref().unwrap();
+        assert_eq!(rows[0].account_id.0, "a");
+        assert_eq!(rows[2].account_id.0, "b");
+        search.sort = Relevance;
+        search.sort_hits();
+        assert_eq!(search.results.unwrap(), ranked);
+    }
+
+    #[test]
+    fn delayed_replies_respect_local_edits_and_reject_only_contradicted_hits() {
+        let mut search = MailSearchState::default();
+        search.begin("is:unread".into());
+        let request = search.request_id;
+        let a = AccountId("a".into());
+        let b = AccountId("b".into());
+        search.pending.extend([a.clone(), b.clone()]);
+        for account in [&a, &b] {
+            search.apply_reply(
+                request,
+                account.clone(),
+                "is:unread",
+                vec![header(&account.0, "1", false)],
+                SearchPhase::Local,
+            );
+        }
+        search.protect_hit(&MessageRef {
+            account_id: a.clone(),
+            id: "removed".into(),
+        });
+        search.apply_reply(
+            request,
+            a.clone(),
+            "is:unread",
+            vec![header("a", "removed", false)],
+            SearchPhase::Provider {
+                rejected_ids: ["1".into()].into(),
+            },
+        );
+        assert_eq!(search.pending.len(), 1);
+        // A late local phase cannot bring back a rejected hit.
+        search.apply_reply(
+            request,
+            a,
+            "is:unread",
+            vec![header("a", "1", false)],
+            SearchPhase::Local,
+        );
+        search.apply_reply(
+            request,
+            b.clone(),
+            "is:unread",
+            vec![],
+            SearchPhase::Unavailable,
+        );
+        assert!(search.pending.is_empty());
+        assert!(search.unavailable.contains(&b));
+        let results = search.results.as_ref().unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].account_id, b);
+        search.begin("is:unread".into());
+        assert!(search.changed.is_empty());
+        assert!(search.unavailable.is_empty());
     }
 
     #[test]

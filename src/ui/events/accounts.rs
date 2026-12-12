@@ -1,23 +1,18 @@
 //! Reduces authentication and account lifecycle events.
 
 use super::super::app::AviaryApp;
-use super::super::state::{AuthState, MainView};
+use super::super::state::{AuthState, MainView, SharedMailboxRequest};
 use crate::model::{Account, AccountId, Provider};
-use crate::runtime::Cmd;
+use crate::runtime::{Cmd, SharedMailboxProgress};
+use gpui_kit::component::notification::Notification;
 use gpui_kit::{Context, Window};
 
 impl AviaryApp {
-    pub(super) fn on_device_code(
-        &mut self,
-        user_code: String,
-        verification_uri: String,
-        message: String,
-    ) {
+    pub(super) fn on_device_code(&mut self, user_code: String, verification_uri: String) {
         self.auth = AuthState::AwaitingCode {
             user_code,
             verification_uri,
         };
-        log::info!("{message}");
     }
 
     pub(super) fn on_google_auth_opening(&mut self, auth_url: String) {
@@ -72,23 +67,12 @@ impl AviaryApp {
             self.send(Cmd::LoadFolders {
                 account_id: account_id.clone(),
             });
-            let account_is_visible = self.mailbox.unified_selected_account.as_ref().map_or_else(
-                || self.unified_account_included(&account_id),
-                |selected| selected == &account_id,
-            );
-            if account_is_visible {
-                if self.mailbox.search.results.is_none() {
-                    self.request_mailbox_refresh();
-                } else {
-                    self.mailbox.search.pending.insert(account_id.clone());
-                    self.send(Cmd::Search {
-                        request_id: self.mailbox.search.request_id,
-                        account_id: account_id.clone(),
-                        query: self.mailbox.search.query.clone(),
-                        scope: self.mail_search_scope(),
-                        limit: self.fetch_limit(&account_id),
-                    });
-                }
+        }
+        if self.active_account_ids().contains(&account_id) {
+            if self.mailbox.search.results.is_some() {
+                self.search_account(account_id);
+            } else if self.view == MainView::Mail {
+                self.request_mailbox_refresh();
             }
         }
     }
@@ -102,6 +86,48 @@ impl AviaryApp {
         log::warn!("account {account_id} unavailable: {error}");
         self.unavailable_accounts
             .insert(account_id, (provider, error));
+    }
+
+    pub(super) fn on_shared_mailbox_progress(
+        &mut self,
+        owner: AccountId,
+        progress: SharedMailboxProgress,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.shared_mailbox_requests.contains_key(&owner) {
+            return;
+        }
+        match progress {
+            SharedMailboxProgress::Consent {
+                user_code,
+                verification_uri,
+            } => {
+                self.shared_mailbox_requests.insert(
+                    owner,
+                    SharedMailboxRequest::Consent {
+                        user_code,
+                        verification_uri,
+                    },
+                );
+            }
+            SharedMailboxProgress::Added { address } => {
+                self.shared_mailbox_requests.remove(&owner);
+                self.toast(
+                    window,
+                    cx,
+                    Notification::success(tr!("toast-shared-mailbox-added", { address: address })),
+                );
+            }
+            SharedMailboxProgress::Failed { error } => {
+                self.shared_mailbox_requests.remove(&owner);
+                self.toast(
+                    window,
+                    cx,
+                    Notification::error(error).title(tr!("toast-shared-mailbox-failed")),
+                );
+            }
+        }
     }
 
     pub(super) fn on_logged_out(&mut self, account_id: AccountId, cx: &mut Context<Self>) {
@@ -207,6 +233,7 @@ impl AviaryApp {
         }
 
         self.accounts.retain(|account| account.id != account_id);
+        self.shared_mailbox_requests.remove(&account_id);
         self.settings_ui = None;
         self.unavailable_accounts.remove(&account_id);
         self.contacts.by_account.remove(&account_id);
@@ -219,10 +246,14 @@ impl AviaryApp {
         self.mailbox
             .messages
             .retain(|message| message.account_id != account_id);
+        self.mailbox.search.pending.remove(&account_id);
+        self.mailbox.search.unavailable.remove(&account_id);
         if let Some(results) = &mut self.mailbox.search.results {
             results.retain(|message| message.account_id != account_id);
         }
         if self.mailbox.unified_selected_account.as_ref() == Some(&account_id) {
+            self.mailbox.clear_search();
+            self.search_input_reset_pending = true;
             self.mailbox.unified_selected_account = None;
             self.mailbox.selected_folder_id = None;
         }

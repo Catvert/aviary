@@ -65,6 +65,13 @@ impl RequestGate {
     }
 }
 
+fn mailbox_root(mailbox: Option<&str>) -> String {
+    match mailbox {
+        None => format!("{BASE}/me"),
+        Some(address) => format!("{BASE}/users/{}", urlencoding::encode(address)),
+    }
+}
+
 /// Authenticated Graph transport shared by every provider operation.
 ///
 /// Graph's Outlook APIs enforce their concurrency budget per app *and*
@@ -76,6 +83,10 @@ pub struct Client<'a> {
     http: &'a reqwest::Client,
     access_token: &'a str,
     request_gate: Option<&'a Arc<RequestGate>>,
+    /// Mailbox every call addresses: `None` is the signed-in user (`/me`),
+    /// `Some(address)` a shared mailbox reached through that user's
+    /// delegated rights (`/users/{address}`).
+    mailbox: Option<&'a str>,
 }
 
 impl<'a> Client<'a> {
@@ -83,11 +94,13 @@ impl<'a> Client<'a> {
         http: &'a reqwest::Client,
         access_token: &'a str,
         request_gate: &'a Arc<RequestGate>,
+        mailbox: Option<&'a str>,
     ) -> Self {
         Self {
             http,
             access_token,
             request_gate: Some(request_gate),
+            mailbox,
         }
     }
 
@@ -98,7 +111,24 @@ impl<'a> Client<'a> {
             http,
             access_token,
             request_gate: None,
+            mailbox: None,
         }
+    }
+
+    /// The same transport aimed at another mailbox. Used while a shared
+    /// mailbox is being added, before it has an account (and a gate) of its
+    /// own.
+    pub(crate) fn with_mailbox(mut self, mailbox: Option<&'a str>) -> Self {
+        self.mailbox = mailbox;
+        self
+    }
+
+    /// Root of every mailbox-scoped URL: `/me` for the signed-in user,
+    /// `/users/{address}` for a shared mailbox. Endpoints that belong to the
+    /// *person* rather than the mailbox (`/me` itself, `/me/people`) keep
+    /// writing `/me` directly.
+    pub(super) fn root(&self) -> String {
+        mailbox_root(self.mailbox)
     }
 
     fn get(&self, url: impl reqwest::IntoUrl) -> RequestBuilder<'_> {
@@ -280,7 +310,7 @@ mod messages;
 mod people;
 mod tags;
 
-pub use accounts::get_me;
+pub use accounts::{get_me, open_shared_mailbox};
 pub use attachments::fetch_attachment;
 pub use calendar::{
     create_event, delete_event, list_events, move_event, respond_to_invitation, update_event,
@@ -314,6 +344,15 @@ mod transport_tests {
         assert_eq!(
             retry_delay(Some(&HeaderValue::from_static("120")), 0),
             Duration::from_secs(120)
+        );
+    }
+
+    #[test]
+    fn a_shared_mailbox_is_addressed_under_users_not_me() {
+        assert_eq!(mailbox_root(None), format!("{BASE}/me"));
+        assert_eq!(
+            mailbox_root(Some("equipe+support@example.com")),
+            format!("{BASE}/users/equipe%2Bsupport%40example.com")
         );
     }
 

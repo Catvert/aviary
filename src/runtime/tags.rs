@@ -23,6 +23,21 @@ pub(super) async fn load(account: Arc<BgAccount>) {
             account_id: account.id.clone(),
             tags,
         }),
+        // A shared mailbox's category list (`outlook/masterCategories`) is
+        // read with MailboxSettings rights, which have no `.Shared` variant:
+        // a delegate is normally refused. That is a property of the mailbox,
+        // not a failure worth a toast at every load — show no tags instead.
+        // Categories already on its messages still display, as plain names.
+        Err(error)
+            if account.shared.is_some()
+                && crate::providers::error::status_of(&error)
+                    .is_some_and(|status| matches!(status.as_u16(), 403 | 404)) =>
+        {
+            account.emit(Evt::Tags {
+                account_id: account.id.clone(),
+                tags: Vec::new(),
+            });
+        }
         Err(error) => account.emit(Evt::Error(
             tr!("runtime-error-tags", {
                 error: format!("{error:#}")

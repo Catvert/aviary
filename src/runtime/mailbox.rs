@@ -1142,80 +1142,57 @@ pub(super) async fn perform_mark_read(
 /// Cache-first search: the local full-text index answers first — instantly and
 /// without a network round-trip — then the provider reconciles.
 ///
-/// Both phases emit `Evt::SearchResults`; the UI deduplicates and merges them,
-/// so the provider adds whatever the cache had not seen instead of replacing
-/// what is already on screen. The local hits come back ranked by relevance
-/// (`bm25`), which decides *which* ones survive the `limit`; the view then
-/// sorts everything chronologically, as it does for a folder listing.
+/// Keep progress and errors tied to the submission. A global status or
+/// error event could surface after the user has switched to a new search.
 pub(super) async fn search_messages(
     account: Arc<BgAccount>,
     request_id: u64,
     query: String,
-    scope: crate::runtime::protocol::SearchScope,
+    parsed: Arc<crate::search_query::SearchQuery>,
+    scope: super::SearchScope,
     limit: usize,
 ) {
-    // The field is parsed once here; the cache and the provider each render
-    // the result into their own dialect, so `de:alice` means the same thing
-    // whichever answers.
-    let parsed = crate::search_query::SearchQuery::parse(&query);
-    // Every path below ends with a `finished` reply, including the failures:
-    // the UI is waiting for it to stop announcing a search in progress.
-    let finished = |messages: Vec<MessageHeader>| Evt::SearchResults {
-        request_id,
-        account_id: account.id.clone(),
-        query: query.clone(),
-        messages,
-        finished: true,
+    use super::SearchPhase;
+
+    let emit = |messages, phase| {
+        account.emit(Evt::SearchResults {
+            request_id,
+            account_id: account.id.clone(),
+            query: query.clone(),
+            messages,
+            phase,
+        })
     };
     if parsed.is_empty() {
-        account.emit(finished(Vec::new()));
+        emit(
+            Vec::new(),
+            SearchPhase::Provider {
+                rejected_ids: Default::default(),
+            },
+        );
         return;
     }
-    let cached = account
+    match account
         .global
         .cache
         .search(
-            parsed.clone(),
+            (*parsed).clone(),
             Some(account.id.clone()),
             scope.clone(),
             limit,
         )
-        .await;
-    let mut answered_locally = false;
-    match cached {
-        Ok(messages) if !messages.is_empty() => {
-            answered_locally = true;
-            account.emit(Evt::SearchResults {
-                request_id,
-                account_id: account.id.clone(),
-                query: query.clone(),
-                messages,
-                finished: false,
-            });
-        }
+        .await
+    {
+        Ok(messages) if !messages.is_empty() => emit(messages, SearchPhase::Local),
         Ok(_) => {}
-        // A degraded index must not take the provider search down with it.
-        Err(e) => log::warn!("local search failed: {e:#}"),
+        Err(_) => log::warn!("local search failed"),
     }
 
-    // Not `auth_or_report`: offline, having already shown local results, an
-    // error toast would contradict what the user is looking at.
-    let auth = match account.ensure_auth().await {
-        Ok(auth) => auth,
-        Err(e) => {
-            if !answered_locally {
-                account.emit(Evt::Error(e.to_string()));
-            } else {
-                log::info!("search served from cache only: {e:#}");
-            }
-            account.emit(finished(Vec::new()));
-            return;
-        }
+    let Ok(auth) = account.ensure_auth().await else {
+        emit(Vec::new(), SearchPhase::Unavailable);
+        return;
     };
     let _permit = account.mailbox_permit().await;
-    account.emit(Evt::Status(
-        tr!("status-searching", { query: query.clone() }).to_string(),
-    ));
     let searched = retry_read(|| async {
         account
             .session(&auth)
@@ -1225,20 +1202,22 @@ pub(super) async fn search_messages(
     .await;
     match searched {
         Ok(mut messages) => {
-            // Backends drop what their dialect cannot express — Graph cannot
-            // combine `$search` with a date filter, IMAP has no attachment
-            // predicate — so the query is re-applied to what came back. Without
-            // this, `avec:pj` would quietly return messages without one.
-            messages.retain(|message| parsed.matches(message));
-            for m in &mut messages {
-                m.account_id = account.id.clone();
-            }
-            account.emit(finished(messages));
+            // A newly read message, for example, must also disappear from
+            // the cached unread hits. Absence from a limited page alone
+            // proves nothing about a cached hit.
+            let mut rejected_ids = std::collections::HashSet::new();
+            messages.retain_mut(|message| {
+                if !parsed.matches(message) {
+                    rejected_ids.insert(message.id.clone());
+                    return false;
+                }
+                message.account_id = account.id.clone();
+                true
+            });
+            messages.truncate(limit);
+            emit(messages, SearchPhase::Provider { rejected_ids });
         }
-        Err(e) => {
-            account.emit(Evt::Error(e.to_string()));
-            account.emit(finished(Vec::new()));
-        }
+        Err(_) => emit(Vec::new(), SearchPhase::Unavailable),
     }
 }
 

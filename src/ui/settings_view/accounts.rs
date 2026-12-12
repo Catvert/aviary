@@ -1,18 +1,19 @@
 //! Accounts tab: connected accounts and Azure/Google configuration.
 
 use super::super::app::AviaryApp;
+use super::super::state::SharedMailboxRequest;
 use super::labelled;
-use crate::model::Provider;
+use crate::model::{AccountId, Provider};
 use crate::runtime::Cmd;
 use gpui_kit::component::{
     button::{Button, ButtonGroup, ButtonVariants},
     color_picker::ColorPicker,
     h_flex,
-    input::Input,
+    input::{Input, InputState},
     menu::{DropdownMenu, PopupMenuItem},
-    v_flex, ActiveTheme, Disableable, IconName, Sizable, StyledExt,
+    v_flex, ActiveTheme, Disableable, IconName, Sizable, StyledExt, Theme,
 };
-use gpui_kit::{div, prelude::*, px, Context};
+use gpui_kit::{div, prelude::*, px, ClipboardItem, Context, Entity};
 
 impl AviaryApp {
     pub(super) fn refresh_account_customizations(&mut self, cx: &mut Context<Self>) {
@@ -94,6 +95,145 @@ impl AviaryApp {
             .child(self.render_provider_config_section(cx))
     }
 
+    /// Asks the runtime to open the shared mailbox typed under `owner`.
+    pub(super) fn submit_shared_mailbox(&mut self, owner: &AccountId, cx: &mut Context<Self>) {
+        if self.shared_mailbox_requests.contains_key(owner) {
+            return;
+        }
+        let Some(input) = self
+            .settings_ui
+            .as_ref()
+            .and_then(|ui| ui.account_editors.get(owner))
+            .and_then(|editor| editor.shared_mailbox.clone())
+        else {
+            return;
+        };
+        let address = input.read(cx).value().trim().to_string();
+        if address.is_empty() {
+            return;
+        }
+        self.shared_mailbox_requests
+            .insert(owner.clone(), SharedMailboxRequest::Checking);
+        self.send(Cmd::AddSharedMailbox {
+            owner: owner.clone(),
+            address,
+        });
+        cx.notify();
+    }
+
+    /// Field and button opening a shared mailbox with `owner`, plus the
+    /// consent step when the runtime needs one.
+    fn render_shared_mailbox_adder(
+        &self,
+        owner: &AccountId,
+        input: &Entity<InputState>,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let request = self.shared_mailbox_requests.get(owner);
+        let submit_owner = owner.clone();
+        let mut section = v_flex()
+            .gap_1()
+            .pt_3()
+            .border_t_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .text_sm()
+                    .font_semibold()
+                    .child(tr!("settings-shared-mailbox-heading")),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(tr!("settings-shared-mailbox-description")),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div().flex_1().max_w(px(460.)).child(
+                            Input::new(input)
+                                .small()
+                                .w_full()
+                                .disabled(request.is_some()),
+                        ),
+                    )
+                    .child(
+                        Button::new(gpui_kit::ElementId::Name(
+                            format!("shared-mailbox-add-{}", owner.0).into(),
+                        ))
+                        .small()
+                        .outline()
+                        .icon(super::super::icons::app_icon("plus"))
+                        .label(tr!("settings-shared-mailbox-add"))
+                        .loading(request.is_some())
+                        .disabled(request.is_some())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.submit_shared_mailbox(&submit_owner, cx);
+                        })),
+                    ),
+            );
+        if let Some(SharedMailboxRequest::Consent {
+            user_code,
+            verification_uri,
+        }) = request
+        {
+            let code = user_code.clone();
+            let uri = verification_uri.clone();
+            section = section.child(
+                v_flex()
+                    .gap_2()
+                    .mt_1()
+                    .p_2()
+                    .rounded(theme.radius)
+                    .bg(theme.secondary)
+                    .child(
+                        div()
+                            .text_sm()
+                            .child(tr!("settings-shared-mailbox-consent")),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .font_family("JetBrains Mono")
+                                    .text_lg()
+                                    .font_bold()
+                                    .child(user_code.clone()),
+                            )
+                            .child(
+                                Button::new(gpui_kit::ElementId::Name(
+                                    format!("shared-mailbox-copy-{}", owner.0).into(),
+                                ))
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Copy)
+                                .tooltip(tr!("settings-shared-mailbox-copy-code"))
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
+                                }),
+                            )
+                            .child(
+                                Button::new(gpui_kit::ElementId::Name(
+                                    format!("shared-mailbox-open-{}", owner.0).into(),
+                                ))
+                                .small()
+                                .primary()
+                                .icon(IconName::ExternalLink)
+                                .label(tr!("login-microsoft-open"))
+                                .on_click(move |_, _, cx| cx.open_url(&uri)),
+                            ),
+                    ),
+            );
+        }
+        section
+    }
+
     fn move_account(&mut self, account_id: &crate::model::AccountId, offset: isize) {
         let mut order: Vec<String> = self
             .ordered_accounts()
@@ -140,6 +280,15 @@ impl AviaryApp {
                 .expect("account editor initialized with settings UI");
             let display_name = editor.display_name.clone();
             let color = editor.color.clone();
+            let shared_mailbox_input = editor.shared_mailbox.clone();
+            let shared_owner_label = a.shared_via.as_ref().map(|owner| {
+                self.accounts
+                    .iter()
+                    .find(|account| &account.id == owner)
+                    .map(|account| account.email.clone())
+                    .unwrap_or_else(|| owner.0.clone())
+            });
+            let is_shared = shared_owner_label.is_some();
             let reset_color = color.clone();
             let default_button = Button::new(gpui_kit::ElementId::Name(
                 format!("account-default-{}", aid.0).into(),
@@ -212,7 +361,24 @@ impl AviaryApp {
                                                     .text_xs()
                                                     .text_color(theme.secondary_foreground)
                                                     .child(provider_label),
-                                            ),
+                                            )
+                                            .when_some(shared_owner_label, |row, owner| {
+                                                row.child(
+                                                    div()
+                                                        .flex_none()
+                                                        .px_2()
+                                                        .py_0p5()
+                                                        .rounded_full()
+                                                        .border_1()
+                                                        .border_color(theme.border)
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(tr!(
+                                                            "settings-shared-mailbox-badge",
+                                                            { owner: owner }
+                                                        )),
+                                                )
+                                            }),
                                     )
                                     .child(
                                         div()
@@ -273,7 +439,11 @@ impl AviaryApp {
                                         ))
                                         .danger()
                                         .small()
-                                        .label(tr!("settings-logout"))
+                                        .label(if is_shared {
+                                            tr!("settings-shared-mailbox-remove")
+                                        } else {
+                                            tr!("settings-logout")
+                                        })
                                         .on_click(
                                             cx.listener(move |this, _, _, cx| {
                                                 this.send(Cmd::Logout(logout_aid.clone()));
@@ -335,7 +505,10 @@ impl AviaryApp {
                                         ),
                                 ),
                             ),
-                    ),
+                    )
+                    .when_some(shared_mailbox_input, |card, input| {
+                        card.child(self.render_shared_mailbox_adder(&aid, &input, &theme, cx))
+                    }),
             );
         }
         let mut unavailable: Vec<_> = self.unavailable_accounts.clone().into_iter().collect();
@@ -359,7 +532,7 @@ impl AviaryApp {
                     .child(
                         v_flex()
                             .flex_1()
-                            .child(div().font_semibold().child(aid.0.clone()))
+                            .child(div().font_semibold().child(unavailable_label(&aid)))
                             .child(
                                 div().text_sm().text_color(theme.muted_foreground).child(
                                     tr!("settings-reconnect-required", { provider: provider }),
@@ -499,4 +672,16 @@ impl AviaryApp {
                 )
             })
     }
+}
+
+/// Name of an account that could not be restored. A shared mailbox's id is
+/// `<owner>#<address>`: the address is what the user added. An owner id may
+/// itself contain `#` (guest UPNs carry `#EXT#@tenant`), whose tail starts
+/// with `@` and is therefore not taken for an address.
+fn unavailable_label(id: &AccountId) -> String {
+    id.0.rsplit_once('#')
+        .map(|(_, address)| address)
+        .filter(|address| !address.starts_with('@') && address.contains('@'))
+        .unwrap_or(&id.0)
+        .to_string()
 }

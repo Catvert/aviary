@@ -343,8 +343,7 @@ impl AviaryApp {
             Evt::DeviceCode {
                 user_code,
                 verification_uri,
-                message,
-            } => self.on_device_code(user_code, verification_uri, message),
+            } => self.on_device_code(user_code, verification_uri),
             Evt::GoogleAuthOpening { auth_url } => {
                 self.on_google_auth_opening(auth_url);
             }
@@ -357,6 +356,9 @@ impl AviaryApp {
                 provider,
                 error,
             } => self.on_account_restore_failed(account_id, provider, error),
+            Evt::SharedMailbox { owner, progress } => {
+                self.on_shared_mailbox_progress(owner, progress, window, cx)
+            }
             Evt::Messages {
                 account_id,
                 folder_id,
@@ -574,8 +576,8 @@ impl AviaryApp {
                 account_id,
                 query,
                 messages,
-                finished,
-            } => self.on_search_results(request_id, account_id, query, messages, finished),
+                phase,
+            } => self.on_search_results(request_id, account_id, query, messages, phase),
             Evt::CalendarEvents {
                 account_id,
                 from,

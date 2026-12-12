@@ -1593,8 +1593,8 @@ async fn modify_labels(
 /// closest of the three backends to Aviary's own operators.
 ///
 /// Values are quoted so a space or a colon inside one cannot be read as more
-/// operators. Dates use Gmail's `YYYY/MM/DD`, and `after:` is inclusive on
-/// Gmail's side as it is here.
+/// operators. Calendar dates in Gmail use Pacific midnight. Send Unix
+/// seconds instead and allow the boundary second through the local check.
 pub(super) fn search_expression(query: &SearchQuery) -> String {
     fn quote(value: &str) -> String {
         format!("\"{}\"", value.replace('"', " "))
@@ -1624,10 +1624,16 @@ pub(super) fn search_expression(query: &SearchQuery) -> String {
         None => {}
     }
     if let Some(before) = query.before {
-        parts.push(format!("before:{}", before.format("%Y/%m/%d")));
+        parts.push(format!(
+            "before:{}",
+            crate::search_query::start_of_day(before).timestamp()
+        ));
     }
     if let Some(after) = query.after {
-        parts.push(format!("after:{}", after.format("%Y/%m/%d")));
+        parts.push(format!(
+            "after:{}",
+            crate::search_query::start_of_day(after).timestamp() - 1
+        ));
     }
     for term in &query.terms {
         parts.push(quote(term));
@@ -1650,6 +1656,12 @@ pub async fn search(
         .query(&[("q", expression.as_str()), ("maxResults", limit_s.as_str())]);
     // Scoping is a label restriction. `with_folder_labels` also re-adds INBOX
     // for a category, a Gmail tab being the intersection of the two.
+    let include_spam_trash = matches!(folder_id, Some(Some("SPAM" | "TRASH")));
+    let request = if include_spam_trash {
+        request.query(&[("includeSpamTrash", "true")])
+    } else {
+        request
+    };
     let request = match folder_id {
         Some(folder) => with_folder_labels(request, folder.unwrap_or("INBOX")),
         None => request,
@@ -1672,7 +1684,14 @@ pub async fn search(
     let extra = (!expression.trim().is_empty()).then_some(expression.as_str());
     let (headers_result, attach_ids) = tokio::join!(
         fetch_metadata_batch(client, access_token, ids),
-        fetch_has_attachment_ids(client, access_token, scope, extra, false, limit.max(1)),
+        fetch_has_attachment_ids(
+            client,
+            access_token,
+            scope,
+            extra,
+            include_spam_trash,
+            limit.max(1)
+        ),
     );
     let mut headers = headers_result?;
     mark_attachment_hits(&mut headers, &attach_ids);
@@ -2149,7 +2168,7 @@ mod tests {
     #[test]
     fn search_expression_renders_gmail_operators() {
         let query = SearchQuery::parse(
-            "de:alice objet:\"bon de commande\" avec:pj est:non-lu avant:2026-03-15 contrat",
+            "de:alice objet:\"bon de commande\" avec:pj est:non-lu avant:2026-03-15 after:1970-01-02 contrat",
         );
         let rendered = super::search_expression(&query);
         assert!(rendered.contains("from:\"alice\""), "{rendered}");
@@ -2159,7 +2178,8 @@ mod tests {
         );
         assert!(rendered.contains("has:attachment"), "{rendered}");
         assert!(rendered.contains("is:unread"), "{rendered}");
-        assert!(rendered.contains("before:2026/03/15"), "{rendered}");
+        assert!(rendered.contains("before:1773532800"), "{rendered}");
+        assert!(rendered.contains("after:86399"), "{rendered}");
         assert!(rendered.contains("\"contrat\""), "{rendered}");
     }
 
