@@ -27,8 +27,14 @@ impl AviaryApp {
         let accounts_list = self.render_account_rows(cx);
 
         // Dropdown contents are cached by element id; include the language so
-        // its labels refresh immediately when the locale changes.
-        let add_account_variant = usize::from(self.settings.global.language.to_lang_id() == "fr");
+        // its labels refresh immediately when the locale changes. The arm must
+        // be distinct per locale, or a switch between two non-French languages
+        // would keep the stale cached menu.
+        let add_account_variant: usize = match self.settings.global.language.to_lang_id() {
+            "fr" => 1,
+            "zh-CN" => 2,
+            _ => 0,
+        };
         let add_account_entity = cx.entity();
         let add_account_button = Button::new(("settings-add-account", add_account_variant))
             .primary()

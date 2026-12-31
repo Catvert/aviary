@@ -128,7 +128,7 @@ jobs:
 
       # Cheap and independent of the Rust build, so a missing translation is
       # reported in seconds rather than after a full compile.
-      - name: fr and en expose the same keys
+      - name: en, fr and zh-CN expose the same keys
         run: |
           python3 - <<'PY'
           import json, sys
@@ -140,13 +140,21 @@ jobs:
                   found |= keys(value, path) if isinstance(value, dict) else {path}
               return found
 
-          fr = keys(json.load(open("assets/i18n/fr.json")))
-          en = keys(json.load(open("assets/i18n/en.json")))
-          missing_en, missing_fr = sorted(fr - en), sorted(en - fr)
-          for key in missing_en:
-              print(f"missing in en.json: {key}")
-          for key in missing_fr:
-              print(f"missing in fr.json: {key}")
-          print(f"{len(fr & en)} shared keys")
-          sys.exit(1 if missing_en or missing_fr else 0)
+          catalogs = {
+              name: keys(json.load(open(f"assets/i18n/{name}.json")))
+              for name in ("en", "fr", "zh-CN")
+          }
+          en = catalogs["en"]
+          failed = False
+          for name in ("fr", "zh-CN"):
+              missing = sorted(en - catalogs[name])
+              extra = sorted(catalogs[name] - en)
+              for key in missing:
+                  print(f"missing in {name}.json: {key}")
+              for key in extra:
+                  print(f"missing in en.json: {key}")
+              failed |= bool(missing or extra)
+          shared = len(en & catalogs["fr"] & catalogs["zh-CN"])
+          print(f"{shared} shared keys")
+          sys.exit(1 if failed else 0)
           PY

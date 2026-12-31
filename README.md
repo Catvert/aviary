@@ -16,7 +16,7 @@ gaps listed under [Platforms](#platforms).
 - **Calendar** — continuously scrolling week grid, list view, event editing,
   meeting-request responses, subscribed iCalendar feeds.
 - **Kanban** — one column per tag, native drag and drop.
-- **Contacts**, offline mail cache (SQLite), durable outbox, French/English UI,
+- **Contacts**, offline mail cache (SQLite), durable outbox, French/English/Chinese UI,
   optional offline spell checking and LanguageTool integration.
 
 ### Pinned messages
@@ -198,8 +198,8 @@ UI. The short version:
 - **Mutations are durable.** Sends, moves, flags and read-state changes go
   through an SQLite-backed outbox that retries with exponential backoff and
   deliberately refuses to replay a send that may already have been delivered.
-- **All user-visible strings go through `tr!`** (`assets/i18n/{fr,en}.json`);
-  both catalogs must stay key- and placeholder-compatible.
+- **All user-visible strings go through `tr!`** (`assets/i18n/{fr,en,zh-CN}.json`);
+  all catalogs must stay key- and placeholder-compatible.
 
 ## Contributing
 
