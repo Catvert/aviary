@@ -360,6 +360,13 @@ impl AviaryApp {
                     LanguageChoice::English,
                     g.language,
                     cx,
+                ))
+                .child(self.language_button(
+                    "lang-zh",
+                    tr!("settings-language-chinese").to_string(),
+                    LanguageChoice::Chinese,
+                    g.language,
+                    cx,
                 )),
         )
     }

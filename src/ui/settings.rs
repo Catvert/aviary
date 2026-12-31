@@ -393,6 +393,7 @@ pub enum LanguageChoice {
     System,
     English,
     French,
+    Chinese,
 }
 
 impl LanguageChoice {
@@ -401,6 +402,7 @@ impl LanguageChoice {
         match self {
             Self::English => "en",
             Self::French => "fr",
+            Self::Chinese => "zh-CN",
             Self::System => detect_system_language(),
         }
     }
@@ -415,6 +417,9 @@ fn detect_system_language() -> &'static str {
         if lower.starts_with("en") {
             return "en";
         }
+        if lower.starts_with("zh") {
+            return "zh-CN";
+        }
     }
     for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
         if let Ok(val) = std::env::var(var) {
@@ -424,6 +429,9 @@ fn detect_system_language() -> &'static str {
             }
             if lower.starts_with("en") {
                 return "en";
+            }
+            if lower.starts_with("zh") {
+                return "zh-CN";
             }
         }
     }

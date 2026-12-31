@@ -23,6 +23,7 @@ pub(super) fn current_locale() -> Locale {
     let lang = rust_i18n::locale();
     match lang.as_ref() {
         "fr" | "fr-FR" => Locale::fr_FR,
+        "zh" | "zh-CN" | "zh_CN" | "zh-Hans" => Locale::zh_CN,
         _ => Locale::en_US,
     }
 }

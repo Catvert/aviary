@@ -822,11 +822,13 @@ fn short_text_language_fallback(
         .split(['-', '_'])
         .next()
         .unwrap_or_default();
-    if matches!(detected, "fr" | "en") {
+    if matches!(detected, "fr" | "en" | "zh") {
         return None;
     }
     Some(if ui_language.starts_with("fr") {
         "fr"
+    } else if ui_language.starts_with("zh") {
+        "zh"
     } else {
         "en-US"
     })
@@ -1094,6 +1096,14 @@ mod tests {
         );
         assert_eq!(
             short_text_language_fallback("about this", Some("en-US"), "fr"),
+            None
+        );
+        assert_eq!(
+            short_text_language_fallback("关于这个", Some("eo"), "zh-CN"),
+            Some("zh")
+        );
+        assert_eq!(
+            short_text_language_fallback("about this", Some("zh"), "zh-CN"),
             None
         );
         assert_eq!(

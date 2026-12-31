@@ -19,5 +19,5 @@ Three rules worth stating here, because getting them wrong is expensive:
   Use synthetic placeholders (`Contact A`) and reserved domains
   (`example.com`, `example.test`, `example.invalid`).
 - **`just clippy` (with `-D warnings`) and `just test` must stay green**, and
-  every user-visible string goes through `tr!` with both `assets/i18n/fr.json`
-  and `en.json` updated. See [`CONTRIBUTING.md`](CONTRIBUTING.md).
+  every user-visible string goes through `tr!` with `assets/i18n/fr.json`,
+  `en.json` and `zh-CN.json` updated. See [`CONTRIBUTING.md`](CONTRIBUTING.md).

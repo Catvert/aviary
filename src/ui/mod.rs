@@ -53,6 +53,8 @@ pub use settings::Settings;
 const I18N_EN: &str = include_str!("../../assets/i18n/en.json");
 #[cfg(test)]
 const I18N_FR: &str = include_str!("../../assets/i18n/fr.json");
+#[cfg(test)]
+const I18N_ZH_CN: &str = include_str!("../../assets/i18n/zh-CN.json");
 
 /// Fonts shared by the gpui text engine and Blitz renderer.
 /// Registering them in gpui does not automatically expose them to
@@ -208,7 +210,7 @@ pub fn run(
 
 #[cfg(test)]
 mod i18n_tests {
-    use super::{I18N_EN, I18N_FR};
+    use super::{I18N_EN, I18N_FR, I18N_ZH_CN};
     use std::collections::{BTreeMap, BTreeSet};
 
     fn catalog(source: &str) -> BTreeMap<String, String> {
@@ -228,14 +230,22 @@ mod i18n_tests {
     fn translation_catalogs_have_matching_keys_and_placeholders() {
         let en = catalog(I18N_EN);
         let fr = catalog(I18N_FR);
+        let zh = catalog(I18N_ZH_CN);
         let en_keys: BTreeSet<_> = en.keys().collect();
         let fr_keys: BTreeSet<_> = fr.keys().collect();
+        let zh_keys: BTreeSet<_> = zh.keys().collect();
         assert_eq!(en_keys, fr_keys, "translation catalog keys differ");
+        assert_eq!(en_keys, zh_keys, "translation catalog keys differ");
 
         for key in en_keys {
             assert_eq!(
                 placeholders(&en[key]),
                 placeholders(&fr[key]),
+                "placeholder mismatch for translation key {key}"
+            );
+            assert_eq!(
+                placeholders(&en[key]),
+                placeholders(&zh[key]),
                 "placeholder mismatch for translation key {key}"
             );
         }
@@ -257,18 +267,38 @@ mod i18n_tests {
             fr["settings-ai-default-reader-translation-target"],
             "français"
         );
+
+        let zh = catalog(I18N_ZH_CN);
+        let prompt = &zh["settings-ai-default-prompt-generate"];
+        assert!(prompt.contains("\n\n说明：\n[[instruction]]"));
+        assert!(prompt.contains("\n\n主题（仅作背景参考）：\n[[subject]]"));
+        assert!(prompt.ends_with("[[body]]"));
+
+        let reader_prompt = &zh["settings-ai-default-reader-translation-prompt"];
+        assert!(reader_prompt.contains("\n\n目标语言：\n[[instruction]]"));
+        assert!(reader_prompt.contains("\n\n参考主题：\n[[subject]]"));
+        assert!(!reader_prompt.contains("[[body]]"));
+        assert_eq!(zh["settings-ai-default-reader-translation-target"], "中文");
     }
 
     #[test]
-    fn rust_i18n_embeds_and_interpolates_both_locales() {
+    fn rust_i18n_embeds_and_interpolates_every_locale() {
         assert_eq!(
             rust_i18n::t!("status-connected", locale = "en"),
             "Connected"
         );
         assert_eq!(rust_i18n::t!("status-connected", locale = "fr"), "Connecté");
         assert_eq!(
+            rust_i18n::t!("status-connected", locale = "zh-CN"),
+            "已连接"
+        );
+        assert_eq!(
             rust_i18n::t!("status-connected-as", locale = "fr", label = "Camille"),
             "Connecté · Camille"
+        );
+        assert_eq!(
+            rust_i18n::t!("status-connected-as", locale = "zh-CN", label = "Camille"),
+            "已连接 · Camille"
         );
     }
 }

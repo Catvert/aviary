@@ -36,15 +36,37 @@ pub struct SearchQuery {
     pub is_flagged: Option<bool>,
 }
 
-/// Operator names, French and English. Both spellings are accepted whatever
-/// the UI language: users paste queries and carry habits across clients.
-const FROM_KEYS: &[&str] = &["de", "from", "exp", "expediteur", "expéditeur"];
-const TO_KEYS: &[&str] = &["a", "à", "to", "dest", "destinataire", "pour"];
-const SUBJECT_KEYS: &[&str] = &["objet", "sujet", "subject"];
-const BEFORE_KEYS: &[&str] = &["avant", "before"];
-const AFTER_KEYS: &[&str] = &["apres", "après", "after", "depuis", "since"];
-const HAS_KEYS: &[&str] = &["avec", "has", "contient"];
-const IS_KEYS: &[&str] = &["est", "is"];
+/// Operator names, in French, English and Chinese. All spellings are accepted
+/// whatever the UI language: users paste queries and carry habits across
+/// clients.
+const FROM_KEYS: &[&str] = &[
+    "de",
+    "from",
+    "exp",
+    "expediteur",
+    "expéditeur",
+    "来自",
+    "发件人",
+    "寄件人",
+];
+const TO_KEYS: &[&str] = &[
+    "a",
+    "à",
+    "to",
+    "dest",
+    "destinataire",
+    "pour",
+    "至",
+    "到",
+    "收件人",
+];
+const SUBJECT_KEYS: &[&str] = &["objet", "sujet", "subject", "主题", "邮件主题"];
+const BEFORE_KEYS: &[&str] = &["avant", "before", "之前", "早于"];
+const AFTER_KEYS: &[&str] = &[
+    "apres", "après", "after", "depuis", "since", "之后", "晚于", "以来",
+];
+const HAS_KEYS: &[&str] = &["avec", "has", "contient", "有", "包含"];
+const IS_KEYS: &[&str] = &["est", "is", "是"];
 
 const ATTACHMENT_VALUES: &[&str] = &[
     "pj",
@@ -56,11 +78,31 @@ const ATTACHMENT_VALUES: &[&str] = &[
     "attachments",
     "fichier",
     "file",
+    "附件",
+    "有附件",
 ];
-const UNREAD_VALUES: &[&str] = &["non-lu", "nonlu", "unread", "new", "nouveau"];
-const READ_VALUES: &[&str] = &["lu", "read"];
-const FLAGGED_VALUES: &[&str] = &["suivi", "marque", "marqué", "flagged", "starred", "star"];
-const UNFLAGGED_VALUES: &[&str] = &["non-suivi", "nonsuivi", "unflagged", "unstarred"];
+const UNREAD_VALUES: &[&str] = &["non-lu", "nonlu", "unread", "new", "nouveau", "未读"];
+const READ_VALUES: &[&str] = &["lu", "read", "已读"];
+const FLAGGED_VALUES: &[&str] = &[
+    "suivi",
+    "marque",
+    "marqué",
+    "flagged",
+    "starred",
+    "star",
+    "标星",
+    "已标星",
+    "已标记",
+    "跟进",
+];
+const UNFLAGGED_VALUES: &[&str] = &[
+    "non-suivi",
+    "nonsuivi",
+    "unflagged",
+    "unstarred",
+    "未标星",
+    "未标记",
+];
 
 fn matches_key(key: &str, keys: &[&str]) -> bool {
     keys.contains(&key)
@@ -284,11 +326,13 @@ fn push_term(target: &mut Vec<String>, value: String) {
     }
 }
 
-/// Splits `key:value`, honouring the quotes around a multi-word value.
-/// Returns `None` for a bare word, or when either side is empty (`:x`, `x:`),
-/// which keeps `Re:` in a pasted subject from being read as an operator.
+/// Splits `key:value`, honouring the quotes around a multi-word value. The
+/// fullwidth colon `：` is accepted too — Chinese input methods produce it by
+/// default. Returns `None` for a bare word, or when either side is empty
+/// (`:x`, `x:`), which keeps `Re:` in a pasted subject from being read as an
+/// operator.
 fn split_operator(token: &str) -> Option<(String, String)> {
-    let (key, value) = token.split_once(':')?;
+    let (key, value) = token.split_once([':', '：'])?;
     if key.is_empty() || value.is_empty() {
         return None;
     }
@@ -353,21 +397,23 @@ fn tokenize(input: &str) -> Vec<String> {
 }
 
 /// Accepts `YYYY-MM-DD`, `DD/MM/YYYY` and `YYYY/MM/DD`, plus the relative
-/// shorthands a mail search actually gets typed with.
+/// shorthands a mail search actually gets typed with (French, English and
+/// Chinese).
 fn parse_date(value: &str) -> Option<NaiveDate> {
     let value = value.trim();
     let folded = fold_value(value);
     let today = Utc::now().date_naive();
     match folded.as_str() {
-        "aujourdhui" | "aujourd'hui" | "today" => return Some(today),
-        "hier" | "yesterday" => return today.pred_opt(),
-        "demain" | "tomorrow" => return today.succ_opt(),
+        "aujourdhui" | "aujourd'hui" | "today" | "今天" => return Some(today),
+        "hier" | "yesterday" | "昨天" => return today.pred_opt(),
+        "demain" | "tomorrow" | "明天" => return today.succ_opt(),
         _ => {}
     }
-    // `7j` / `7d`: that many days back.
+    // `7j` / `7d` / `7天`: that many days back.
     if let Some(days) = folded
         .strip_suffix('j')
         .or_else(|| folded.strip_suffix('d'))
+        .or_else(|| folded.strip_suffix('天'))
         .and_then(|digits| digits.parse::<i64>().ok())
     {
         // `try_days`: `Duration::days` panics on a count that overflows its
@@ -439,6 +485,20 @@ mod tests {
     }
 
     #[test]
+    fn operators_are_recognized_in_chinese_too() {
+        let chinese = SearchQuery::parse("来自:alice 主题:contrat 有:附件 是:未读");
+        assert_eq!(chinese.from, vec!["alice"]);
+        assert_eq!(chinese.subject, vec!["contrat"]);
+        assert_eq!(chinese.has_attachment, Some(true));
+        assert_eq!(chinese.is_read, Some(false));
+
+        // The fullwidth colon is what Chinese input methods produce.
+        let fullwidth = SearchQuery::parse("发件人：alice 收件人：bob");
+        assert_eq!(fullwidth.from, vec!["alice"]);
+        assert_eq!(fullwidth.to, vec!["bob"]);
+    }
+
+    #[test]
     fn operator_values_may_be_quoted() {
         let query = SearchQuery::parse("objet:\"bon de commande\" de:alice");
         assert_eq!(query.subject, vec!["bon de commande"]);
@@ -466,6 +526,11 @@ mod tests {
         let query = SearchQuery::parse("avant:jamais");
         assert!(query.before.is_none());
         assert_eq!(query.terms, vec!["avant:jamais"]);
+        // Unknown operators stay text whatever the colon width.
+        assert_eq!(
+            SearchQuery::parse("truc：machin").terms,
+            vec!["truc：machin"]
+        );
     }
 
     #[test]
@@ -489,6 +554,12 @@ mod tests {
             Some(Utc::now().date_naive())
         );
         assert!(SearchQuery::parse("depuis:7j").after.is_some());
+        // Chinese shorthands resolve against today too.
+        assert_eq!(
+            SearchQuery::parse("之后:昨天").after,
+            Some(Utc::now().date_naive().pred_opt().unwrap())
+        );
+        assert!(SearchQuery::parse("之后:7天").after.is_some());
     }
 
     /// Backends disagree on these predicates, so results are re-checked

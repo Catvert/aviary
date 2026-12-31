@@ -31,7 +31,7 @@ CI runs exactly four things, and they are what a pull request has to pass:
 - `cargo clippy --all-targets -- -D warnings` — no warnings, no `#[allow]`
   added to silence one without a comment saying why
 - `cargo test`
-- `assets/i18n/fr.json` and `en.json` expose the same keys
+- `assets/i18n/fr.json`, `en.json` and `zh-CN.json` expose the same keys
 
 Run `just fmt && just clippy && just test` before opening the pull request; the
 i18n check is a Python snippet in `.github/workflows/ci.yml` you can read in

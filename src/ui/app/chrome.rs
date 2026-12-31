@@ -25,8 +25,14 @@ impl AviaryApp {
         let is_dark = self.settings.global.theme_mode == ThemeMode::Dark;
         // The popup is cached by ElementId. Include the state of
         // connection and language force reconstruction when either changes.
+        // The language arm must be distinct per locale, or a switch between
+        // two non-French languages would keep the stale cached menu.
         let app_menu_variant = usize::from(authenticated) * 2
-            + usize::from(self.settings.global.language.to_lang_id() == "fr");
+            + match self.settings.global.language.to_lang_id() {
+                "fr" => 1,
+                "zh-CN" => 2,
+                _ => 0,
+            };
         let app_menu_entity = cx.entity();
         let app_menu = Button::new(("app-menu", app_menu_variant))
             .ghost()

@@ -110,6 +110,13 @@ fn should_skip_token(text: &str, range: &Range<usize>, word: &str) -> bool {
         return true;
     }
 
+    // The offline dictionaries only cover French and English. A token built
+    // from CJK characters (Han, kana, Hangul) can never be checked, so
+    // underlining it would be noise — skip it whatever the UI language is.
+    if word.chars().any(is_cjk_character) {
+        return true;
+    }
+
     // Ignore URL/email/inline-image chunks and Markdown link destinations.
     let chunk_start = text[..range.start]
         .rfind(char::is_whitespace)
@@ -127,6 +134,21 @@ fn should_skip_token(text: &str, range: &Range<usize>, word: &str) -> bool {
 
 fn is_correct(engine: &Engine, word: &str) -> bool {
     is_session_word(engine, word) || engine.fr.check(word) || engine.en.check(word)
+}
+
+/// CJK Unified Ideographs and their common blocks: Han script, Japanese
+/// kana, Hangul syllables. Used to keep the fr/en-only spell checker quiet
+/// on tokens it can never check.
+fn is_cjk_character(character: char) -> bool {
+    matches!(
+        character as u32,
+        0x2E80..=0x2FDF // CJK radicals supplement
+            | 0x3040..=0x30FF // Hiragana, Katakana
+            | 0x3400..=0x4DBF // CJK Unified Ideographs Extension A
+            | 0x4E00..=0x9FFF // CJK Unified Ideographs
+            | 0xAC00..=0xD7AF // Hangul syllables
+            | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+    )
 }
 
 /// Whether Aviary's dictionaries (including personal/session words) accept a

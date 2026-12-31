@@ -5,6 +5,7 @@
 // crate when only a translation changes.
 const _: &str = include_str!("../assets/i18n/en.json");
 const _: &str = include_str!("../assets/i18n/fr.json");
+const _: &str = include_str!("../assets/i18n/zh-CN.json");
 rust_i18n::i18n!("assets/i18n", fallback = "en");
 
 /// Bytes currently held by live Rust allocations, maintained by
